@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dapur-calc-v8';
+const CACHE_NAME = 'dapur-calc-v9';
 
 const APP_SHELL = [
   './',

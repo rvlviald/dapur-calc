@@ -16,8 +16,11 @@ import {
 import {
   enrichPortoEntry,
   computePortoSummary,
+  computeLast30DaysMetrics,
   computeInvestorLedger,
   computeWithdrawalStatus,
+  computeMultiWithdrawalStatus,
+  expandWithdrawalOccurrences,
   buildInvestorReport,
 } from '../porto.js';
 import {
@@ -409,4 +412,55 @@ test('Market history: additive merge never deletes old data & WA parser works', 
   assert.equal(getAprTier(115).tier, 'mid');
   assert.equal(getAprTier(135).tier, 'good');
   assert.equal(getAprTier(165).tier, 'top');
+});
+
+test('Recurring & multiple withdrawal plans (GCal / Wolf Habit style) + 30-day metrics', () => {
+  // Monthly recurring withdrawal: 10000 on 25th, 3 times
+  const monthlyPlan = {
+    id: 'w1',
+    targetDate: '2026-12-25',
+    amount: 10000,
+    kind: 'modal',
+    recurrence: { frequency: 'monthly', interval: 1, endType: 'count', count: 3 },
+  };
+  const occs = expandWithdrawalOccurrences(monthlyPlan, '2026-12-12', 365, 10);
+  assert.equal(occs.length, 3);
+  assert.deepEqual(
+    occs.map((o) => o.targetDate),
+    ['2026-12-25', '2027-01-25', '2027-02-25']
+  );
+
+  // Weekly recurring on Mon & Fri, 4 occurrences
+  const weeklyPlan = {
+    id: 'w2',
+    targetDate: '2026-12-14', // Monday
+    amount: 5000,
+    kind: 'profit',
+    recurrence: { frequency: 'weekly', interval: 1, daysOfWeek: [1, 5], endType: 'count', count: 4 },
+  };
+  const wOccs = expandWithdrawalOccurrences(weeklyPlan, '2026-12-12', 90, 10);
+  assert.equal(wOccs.length, 4);
+  assert.deepEqual(
+    wOccs.map((o) => o.targetDate),
+    ['2026-12-14', '2026-12-18', '2026-12-21', '2026-12-25']
+  );
+
+  // Multi-plan status picks nearest occurrence (2026-12-14)
+  const multi = computeMultiWithdrawalStatus([monthlyPlan, weeklyPlan], [], 10000, '2026-12-12');
+  assert.equal(multi.targetDate, '2026-12-14');
+  assert.equal(multi.amount, 5000);
+  assert.equal(multi.upcomingCount, 7);
+
+  // Last 30 days metrics
+  const entries = [
+    { investDate: '2026-10-01', cairDate: '2026-10-08', modal: 10000, profit: 300, isCair: true }, // outside 30d
+    { investDate: '2026-11-20', cairDate: '2026-11-28', modal: 10000, profit: 250, isCair: true }, // inside 30d
+    { investDate: '2026-12-08', cairDate: '2026-12-16', modal: 10000, profit: 250, isCair: false }, // inside 30d
+  ];
+  const m30 = computeLast30DaysMetrics(entries, '2026-12-12');
+  assert.equal(m30.count, 2);
+  assert.equal(m30.profitTotal, 500);
+  assert.equal(m30.profitCair, 250);
+  assert.ok(m30.avgApr > 100);
+  assert.ok(Math.abs(m30.avgAprMonthly - m30.avgApr / 12) < 1e-9);
 });

@@ -1316,3 +1316,159 @@ select:focus {
     animation-duration: 90ms !important;
   }
 }
+
+/* ==================== 30-Day Card, Table View & GCal Recurrence ==================== */
+.figure-strip-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--wm-border);
+  background: var(--wm-surface-inset);
+}
+
+.figure-strip-title {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--wm-text);
+}
+
+.figure-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.figure-grid-3 .figure-cell {
+  padding: 12px 12px;
+}
+
+.figure-grid-3 .figure-cell + .figure-cell {
+  border-left: 1px solid var(--wm-border);
+}
+
+.porto-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  background: var(--wm-surface);
+  border: 1px solid var(--wm-border);
+  border-radius: var(--radius-md);
+}
+
+.porto-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+  min-width: 480px;
+}
+
+.porto-table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--wm-muted);
+  background: var(--wm-surface-inset);
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--wm-border);
+  white-space: nowrap;
+}
+
+.porto-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--wm-border);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.porto-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.porto-table tr.is-cair td {
+  opacity: 0.68;
+}
+
+.porto-table .num-col {
+  text-align: right;
+}
+
+.gcal-form {
+  padding-top: 12px;
+  border-top: 1px solid var(--wm-border);
+}
+
+.gcal-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--wm-surface-inset);
+  border: 1px solid var(--wm-border);
+}
+
+.gcal-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gcal-label {
+  font-size: 0.8rem;
+  color: var(--wm-text-secondary);
+}
+
+.gcal-num-input {
+  width: 72px !important;
+  text-align: center;
+  padding: 7px 8px !important;
+}
+
+.gcal-weekdays-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.weekday-pills {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 6px;
+}
+
+.day-pill {
+  appearance: none;
+  border: 1px solid var(--wm-border);
+  background: var(--wm-surface);
+  color: var(--wm-text-secondary);
+  border-radius: 999px;
+  height: 34px;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.day-pill.active {
+  background: var(--wm-accent);
+  border-color: var(--wm-accent);
+  color: var(--wm-accent-fg);
+}
+
+.withdraw-plan-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--wm-surface-inset);
+  border: 1px solid var(--wm-border);
+  font-size: 0.78rem;
+}
+
+.withdraw-plan-actions {
+  display: flex;
+  gap: 5px;
+  flex-shrink: 0;
+}

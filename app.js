@@ -11,8 +11,10 @@ import { optimizeSelection, computeSummary } from './optimizer.js';
 import {
   enrichPortoEntry,
   computePortoSummary,
+  computeLast30DaysMetrics,
   computeInvestorLedger,
-  computeWithdrawalStatus,
+  computeMultiWithdrawalStatus,
+  expandWithdrawalOccurrences,
   buildInvestorReport,
 } from './porto.js';
 import {
@@ -65,6 +67,7 @@ function defaultState() {
   return {
     activePage: 'calculator',
     theme: 'dark', // 'dark' | 'light' | 'system'
+    portoViewMode: 'card', // 'card' | 'table'
     groupText: '',
     uangGue: '',
     saldoBandar: '',
@@ -75,10 +78,11 @@ function defaultState() {
     sortBy: 'modal_asc', // 'modal_asc' | 'modal_desc' | 'apr_desc' | 'tenor_asc'
     minAprEnabled: false,
     minAprValue: 105,
+    autoCompoundEnabled: false,
     syncPortoEnabled: false,
     porto: [],
     mutations: [],
-    withdrawalPlan: null, // { targetDate, amount, kind, note }
+    withdrawalPlans: [], // [{ id, targetDate, amount, kind, note, recurrence }]
     marketHistory: [], // [{ date, modal, profit, cairDate, tenor, apr }]
     trendGranularity: 'week', // 'week' | 'day'
     portoSubtab: 'deals', // 'deals' | 'mutations'
@@ -96,12 +100,25 @@ function loadState() {
       localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return base;
     const parsed = JSON.parse(raw);
+    let withdrawalPlans = Array.isArray(parsed.withdrawalPlans) ? parsed.withdrawalPlans : [];
+    // Migrate legacy single withdrawalPlan into withdrawalPlans array
+    if (withdrawalPlans.length === 0 && parsed.withdrawalPlan && parsed.withdrawalPlan.targetDate) {
+      withdrawalPlans = [
+        {
+          id: `w-${Date.now()}`,
+          ...parsed.withdrawalPlan,
+          recurrence: { frequency: 'none' },
+        },
+      ];
+    }
     return {
       ...base,
       ...parsed,
       porto: Array.isArray(parsed.porto) ? parsed.porto : [],
       mutations: Array.isArray(parsed.mutations) ? parsed.mutations : [],
       marketHistory: Array.isArray(parsed.marketHistory) ? parsed.marketHistory : [],
+      withdrawalPlans,
+      portoViewMode: parsed.portoViewMode === 'table' ? 'table' : 'card',
       unit: parsed.unit === 1 ? 1 : 1000,
       minAprValue: Number(parsed.minAprValue) > 0 ? Number(parsed.minAprValue) : 105,
     };
@@ -114,6 +131,9 @@ let state = loadState();
 let parsedResult = { today: getSystemTodayISO(), myTag: state.myTag, offers: [] };
 let selectedIds = new Set();
 let editingPortoId = null;
+let editingWithdrawId = null;
+let withdrawRecEnd = 'count'; // 'count' | 'until' | 'never'
+let withdrawWeekdays = new Set();
 let toastTimer = null;
 let undoCallback = null;
 let deferredInstallPrompt = null;
@@ -241,8 +261,8 @@ function getCurrentCash() {
 }
 
 function getWithdrawalStatus() {
-  return computeWithdrawalStatus(
-    state.withdrawalPlan,
+  return computeMultiWithdrawalStatus(
+    state.withdrawalPlans,
     state.porto,
     getCurrentCash(),
     getEffectiveToday()
@@ -458,7 +478,7 @@ function renderCalculatorResults() {
           </div>
           <div class="offer-right">
             <span class="apr-badge tier-${tier} wm-num">${escapeHtml(formatPct(o.apr))}/thn</span>
-            <span class="offer-right-sub wm-num">${escapeHtml(formatCompactRp(o.profitPerDay))}/hr</span>
+            <span class="offer-right-sub wm-num">${escapeHtml(formatPct(o.apr / 12))}/bln · ${escapeHtml(formatCompactRp(o.profitPerDay))}/hr</span>
           </div>
         </div>
       `;
@@ -689,11 +709,13 @@ function renderPortoPage() {
   $('portoAvgApr').textContent = summary.totalCount > 0 ? `${formatPct(summary.avgApr)}/thn` : '—';
   $('portoAvgAprSub').textContent =
     summary.totalCount > 0
-      ? `Aktif ${summary.activeCount > 0 ? formatPct(summary.activeAvgApr) : '—'} · All-time ${formatPct(summary.avgApr)} (${summary.totalCount} dapur)`
+      ? `${formatPct(summary.avgAprMonthly)}/bln · Aktif ${summary.activeCount > 0 ? formatPct(summary.activeAvgApr) : '—'} (${summary.totalCount} dapur)`
       : 'Belum ada data investasi';
   $('portoTotalProfit').textContent = formatRupiah(summary.totalProfit);
   $('portoAvgTenor').textContent =
-    summary.totalCount > 0 ? `Tenor rata-rata ${summary.avgTenor.toFixed(1).replace('.', ',')} hr` : 'Tenor rata-rata —';
+    summary.totalCount > 0
+      ? `Tenor ±${summary.avgTenor.toFixed(1).replace('.', ',')} hr · Est. ${formatCompactRp(summary.activeProfitPerMonth)}/bln`
+      : 'Tenor rata-rata —';
 
   $('ledgerNetModal').textContent = formatRupiah(ledger.netModalInvestor);
   $('ledgerModalSub').textContent =
@@ -718,6 +740,16 @@ function renderPortoPage() {
   $('portoCairModal').textContent = formatRupiah(summary.cairModal);
   $('portoCairProfit').textContent = formatCompactRp(summary.cairProfit);
   $('portoCairTotal').textContent = formatCompactRp(summary.cairTotal);
+
+  // Card 2B: 1 Bulan Terakhir (30 hari)
+  const m30 = computeLast30DaysMetrics(state.porto, today);
+  $('porto30dRange').textContent = `${formatShortDM(m30.startISO)} – ${formatShortDM(m30.endISO)}`;
+  $('porto30dApr').textContent = m30.count > 0 ? `${formatPct(m30.avgApr)}/thn` : '—';
+  $('porto30dAprMonthly').textContent = m30.count > 0 ? `${formatPct(m30.avgAprMonthly)}/bln` : '—/bln';
+  $('porto30dProfit').textContent = formatCompactRp(m30.profitTotal);
+  $('porto30dCount').textContent = `${m30.count} dapur`;
+  $('porto30dPerMonth').textContent = formatCompactRp(m30.profitPerMonth);
+  $('porto30dCairSub').textContent = `Cair: ${formatCompactRp(m30.profitCair)}`;
 
   // Card 3: Trend Chart
   renderTrendChart();
@@ -765,41 +797,87 @@ function renderPortoDealsList() {
   }
 
   const today = getEffectiveToday();
-  listEl.innerHTML = enriched
-    .map((e) => {
-      const { tier } = getAprTier(e.apr);
-      const isDue = !e.isCair && e.cairDate <= today;
-      return `
-        <article class="porto-item tier-${tier} ${e.isCair ? 'is-cair' : ''}">
-          <div class="porto-item-top">
-            <div>
-              <div class="offer-top">
-                <span class="offer-modal wm-num">${escapeHtml(formatRupiah(e.modal))}</span>
-                <span class="offer-profit wm-num">+${escapeHtml(formatCompactRp(e.profit))}</span>
+  if (state.portoViewMode === 'table') {
+    listEl.innerHTML = `
+      <div class="porto-table-wrap">
+        <table class="porto-table">
+          <thead>
+            <tr>
+              <th>Cair</th>
+              <th class="num-col">Modal</th>
+              <th class="num-col">Profit</th>
+              <th class="num-col">APR / Bln</th>
+              <th>Status</th>
+              <th>Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${enriched
+              .map((e) => {
+                const { tier } = getAprTier(e.apr);
+                const isDue = !e.isCair && e.cairDate <= today;
+                return `
+                  <tr class="${e.isCair ? 'is-cair' : ''}">
+                    <td class="wm-num">${escapeHtml(formatShortDM(e.cairDate))} <span style="color:var(--wm-muted)">(${e.tenor}h)</span></td>
+                    <td class="wm-num num-col">${escapeHtml(formatCompactRp(e.modal))}</td>
+                    <td class="wm-num num-col is-green">+${escapeHtml(formatCompactRp(e.profit))}</td>
+                    <td class="wm-num num-col">
+                      <span class="apr-badge tier-${tier}" style="font-size:0.74rem;padding:2px 6px;">${escapeHtml(formatPct(e.apr))}</span>
+                      <span style="color:var(--wm-muted);font-size:0.7rem;">${escapeHtml(formatPct(e.aprMonthly))}/b</span>
+                    </td>
+                    <td>${e.isCair ? '<span class="tag tag-green">Cair</span>' : isDue ? '<span class="tag tag-warn">Tempo</span>' : '<span class="tag">Aktif</span>'}</td>
+                    <td>
+                      <div class="btn-row" style="gap:4px;">
+                        <button class="btn btn-xs ${e.isCair ? '' : 'btn-green-soft'}" type="button" data-toggle-cair="${escapeHtml(e.id)}">${e.isCair ? 'Batal' : 'Cair'}</button>
+                        <button class="btn btn-xs" type="button" data-edit-porto="${escapeHtml(e.id)}">Edit</button>
+                        <button class="btn btn-xs btn-danger-outline" type="button" data-del-porto="${escapeHtml(e.id)}">×</button>
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              })
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  } else {
+    listEl.innerHTML = enriched
+      .map((e) => {
+        const { tier } = getAprTier(e.apr);
+        const isDue = !e.isCair && e.cairDate <= today;
+        return `
+          <article class="porto-item tier-${tier} ${e.isCair ? 'is-cair' : ''}">
+            <div class="porto-item-top">
+              <div>
+                <div class="offer-top">
+                  <span class="offer-modal wm-num">${escapeHtml(formatRupiah(e.modal))}</span>
+                  <span class="offer-profit wm-num">+${escapeHtml(formatCompactRp(e.profit))}</span>
+                </div>
+                <div class="offer-meta wm-num">
+                  <span>${escapeHtml(formatShortDM(e.investDate))} → ${escapeHtml(formatShortDM(e.cairDate))} (${e.tenor} hr)</span>
+                  ${e.isCair ? '<span class="tag tag-green">Cair</span>' : isDue ? '<span class="tag tag-warn">Jatuh tempo</span>' : '<span class="tag">Aktif</span>'}
+                  ${e.isWeekendCair && !e.isCair ? `<span class="tag tag-warn">Sab/Min</span>` : ''}
+                  ${e.note ? `<span class="tag">${escapeHtml(e.note)}</span>` : ''}
+                </div>
               </div>
-              <div class="offer-meta wm-num">
-                <span>${escapeHtml(formatShortDM(e.investDate))} → ${escapeHtml(formatShortDM(e.cairDate))} (${e.tenor} hr)</span>
-                ${e.isCair ? '<span class="tag tag-green">Cair</span>' : isDue ? '<span class="tag tag-warn">Jatuh tempo</span>' : '<span class="tag">Aktif</span>'}
-                ${e.isWeekendCair && !e.isCair ? `<span class="tag tag-warn">Sab/Min</span>` : ''}
-                ${e.note ? `<span class="tag">${escapeHtml(e.note)}</span>` : ''}
+              <div class="offer-right">
+                <span class="apr-badge tier-${tier} wm-num">${escapeHtml(formatPct(e.apr))}/thn</span>
+                <span class="offer-right-sub wm-num">${escapeHtml(formatPct(e.aprMonthly))}/bln · ${escapeHtml(formatCompactRp(e.totalCair))}</span>
               </div>
             </div>
-            <div class="offer-right">
-              <span class="apr-badge tier-${tier} wm-num">${escapeHtml(formatPct(e.apr))}/thn</span>
-              <span class="offer-right-sub wm-num">Total ${escapeHtml(formatCompactRp(e.totalCair))}</span>
+            <div class="porto-item-actions">
+              <button class="btn btn-xs ${e.isCair ? '' : 'btn-green-soft'}" type="button" data-toggle-cair="${escapeHtml(e.id)}">
+                ${e.isCair ? 'Tandai Belum Cair' : 'Konfirmasi Cair'}
+              </button>
+              <button class="btn btn-xs" type="button" data-edit-porto="${escapeHtml(e.id)}">Edit</button>
+              <button class="btn btn-xs btn-danger-outline" type="button" data-del-porto="${escapeHtml(e.id)}">Hapus</button>
             </div>
-          </div>
-          <div class="porto-item-actions">
-            <button class="btn btn-xs ${e.isCair ? '' : 'btn-green-soft'}" type="button" data-toggle-cair="${escapeHtml(e.id)}">
-              ${e.isCair ? 'Tandai Belum Cair' : 'Konfirmasi Cair'}
-            </button>
-            <button class="btn btn-xs" type="button" data-edit-porto="${escapeHtml(e.id)}">Edit</button>
-            <button class="btn btn-xs btn-danger-outline" type="button" data-del-porto="${escapeHtml(e.id)}">Hapus</button>
-          </div>
-        </article>
-      `;
-    })
-    .join('');
+          </article>
+        `;
+      })
+      .join('');
+  }
 
   listEl.querySelectorAll('[data-toggle-cair]').forEach((b) =>
     b.addEventListener('click', () => togglePortoCair(b.dataset.toggleCair))
@@ -856,12 +934,38 @@ function togglePortoCair(id) {
   const idx = state.porto.findIndex((e) => e.id === id);
   if (idx === -1) return;
   const prev = { ...state.porto[idx] };
-  state.porto[idx].isCair = !prev.isCair;
+  const prevMut = state.mutations.slice();
+  const nextCair = !prev.isCair;
+  state.porto[idx].isCair = nextCair;
+
+  const autoMutId = `mc-${id}`;
+  let autoCompounded = false;
+  if (nextCair && state.autoCompoundEnabled && prev.profit > 0) {
+    if (!state.mutations.some((m) => m.id === autoMutId)) {
+      state.mutations.push({
+        id: autoMutId,
+        type: 'compound_profit',
+        date: prev.cairDate || getEffectiveToday(),
+        amount: prev.profit,
+        note: `Auto-compound dapur ${formatShortDM(prev.cairDate)}`,
+      });
+      autoCompounded = true;
+    }
+  } else if (!nextCair) {
+    state.mutations = state.mutations.filter((m) => m.id !== autoMutId);
+  }
+
   saveState();
   renderPortoPage();
-  showToast(state.porto[idx].isCair ? 'Dapur ditandai sudah cair' : 'Status cair dibatalkan', () => {
+  const msg = nextCair
+    ? autoCompounded
+      ? 'Dapur cair & profit otomatis masuk modal'
+      : 'Dapur ditandai sudah cair'
+    : 'Status cair dibatalkan';
+  showToast(msg, () => {
     const i = state.porto.findIndex((e) => e.id === id);
     if (i !== -1) state.porto[i] = prev;
+    state.mutations = prevMut;
     saveState();
     renderPortoPage();
   });
@@ -1004,41 +1108,201 @@ function openReportSheet() {
   openSheet('reportSheet');
 }
 
-function updateWithdrawLivePreview() {
-  const targetDate = $('withdrawDate').value;
-  const amount = Number($('withdrawAmount').value) || 0;
-  $('withdrawAmountFmt').textContent = formatRupiah(amount);
+const FREQ_UNIT_LABELS = {
+  daily: 'hari',
+  weekly: 'minggu',
+  monthly: 'bulan',
+  yearly: 'tahun',
+};
 
-  if (!targetDate || amount <= 0) {
-    $('withdrawLivePreview').textContent = 'Isi tanggal tarik & nominal untuk melihat perhitungan deadline cair.';
+function summarizeRecurrence(rec) {
+  if (!rec || rec.frequency === 'none') return 'Sekali';
+  const unit = FREQ_UNIT_LABELS[rec.frequency] || rec.frequency;
+  const step = rec.interval > 1 ? `Tiap ${rec.interval} ${unit}` : `Tiap ${unit}`;
+  const end =
+    rec.endType === 'count'
+      ? ` · ${rec.count || 1}x`
+      : rec.endType === 'until' && rec.until
+        ? ` · s/d ${formatShortDM(rec.until)}`
+        : '';
+  return `${step}${end}`;
+}
+
+function buildWithdrawPlanFromForm() {
+  const freq = $('withdrawFreq').value || 'none';
+  const recurrence =
+    freq === 'none'
+      ? { frequency: 'none' }
+      : {
+          frequency: freq,
+          interval: Math.max(1, Number($('withdrawInterval').value) || 1),
+          daysOfWeek: freq === 'weekly' ? Array.from(withdrawWeekdays) : [],
+          endType: withdrawRecEnd,
+          count: withdrawRecEnd === 'count' ? Math.max(1, Number($('withdrawEndCount').value) || 1) : null,
+          until: withdrawRecEnd === 'until' ? $('withdrawEndUntil').value || null : null,
+        };
+  return {
+    id: editingWithdrawId || `w-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    targetDate: $('withdrawDate').value,
+    amount: Math.max(0, Number($('withdrawAmount').value) || 0),
+    kind: $('withdrawKind').value,
+    note: $('withdrawNote').value.trim(),
+    recurrence,
+  };
+}
+
+function syncRecurrenceControlsUI() {
+  const freq = $('withdrawFreq').value || 'none';
+  $('withdrawRecurrenceBox').hidden = freq === 'none';
+  $('withdrawIntervalUnit').textContent = FREQ_UNIT_LABELS[freq] || 'bulan';
+  $('withdrawWeekdaysWrap').hidden = freq !== 'weekly';
+
+  document.querySelectorAll('[data-rec-end]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.recEnd === withdrawRecEnd);
+  });
+  $('withdrawEndCountWrap').hidden = withdrawRecEnd !== 'count';
+  $('withdrawEndUntilWrap').hidden = withdrawRecEnd !== 'until';
+
+  document.querySelectorAll('#withdrawWeekdays .day-pill').forEach((btn) => {
+    btn.classList.toggle('active', withdrawWeekdays.has(Number(btn.dataset.dow)));
+  });
+}
+
+function renderWithdrawPlansList() {
+  const listEl = $('withdrawPlansList');
+  const plans = state.withdrawalPlans || [];
+  $('clearWithdrawBtn').hidden = plans.length === 0;
+
+  if (plans.length === 0) {
+    listEl.innerHTML = `<div class="field-help">Belum ada jadwal tarik aktif. Isi form di bawah untuk menambah.</div>`;
     return;
   }
 
-  const st = computeWithdrawalStatus(
-    { targetDate, amount, kind: $('withdrawKind').value },
-    state.porto,
-    getCurrentCash(),
-    getEffectiveToday()
-  );
-  const wkTxt = st.isTargetWeekend
-    ? `Tanggal tarik jatuh di Sabtu/Minggu → dana harus cair paling lambat <b>Jumat ${formatShortDM(st.deadlineDate)}</b>.`
-    : `Deadline cair bank: <b>${formatShortDM(st.deadlineDate)}</b>.`;
-  const holdTxt =
-    st.holdAmount > 0
-      ? `Dapur aktif cair tepat waktu: ${formatCompactRp(st.incomingBeforeDeadline)} · <b>Rem saldo hari ini: ${formatRupiah(st.holdAmount)}</b>.`
-      : `Dapur aktif cair tepat waktu (${formatCompactRp(st.incomingBeforeDeadline)}) sudah cukup — tidak perlu tahan saldo tambahan.`;
+  const today = getEffectiveToday();
+  listEl.innerHTML = plans
+    .map((p) => {
+      const nextOccs = expandWithdrawalOccurrences(p, today, 180, 3);
+      const nextDate = nextOccs[0] ? formatShortDM(nextOccs[0].targetDate) : 'Selesai';
+      const recLabel = summarizeRecurrence(p.recurrence);
+      return `
+        <div class="withdraw-plan-item">
+          <div>
+            <div class="wm-num" style="font-weight:600;">${escapeHtml(formatRupiah(p.amount))} · Next ${escapeHtml(nextDate)}</div>
+            <div class="field-help" style="margin-top:2px;">${escapeHtml(recLabel)}${p.note ? ` · ${escapeHtml(p.note)}` : ''}</div>
+          </div>
+          <div class="withdraw-plan-actions">
+            <button class="btn btn-xs" type="button" data-edit-withdraw="${escapeHtml(p.id)}">Edit</button>
+            <button class="btn btn-xs btn-danger-outline" type="button" data-del-withdraw="${escapeHtml(p.id)}">×</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
 
-  $('withdrawLivePreview').innerHTML = `${wkTxt}<br/>${holdTxt}`;
+  listEl.querySelectorAll('[data-edit-withdraw]').forEach((b) =>
+    b.addEventListener('click', () => startEditWithdrawPlan(b.dataset.editWithdraw))
+  );
+  listEl.querySelectorAll('[data-del-withdraw]').forEach((b) =>
+    b.addEventListener('click', () => deleteWithdrawPlan(b.dataset.delWithdraw))
+  );
+}
+
+function resetWithdrawForm() {
+  editingWithdrawId = null;
+  $('withdrawFormTitle').textContent = 'Tambah Rencana Tarik';
+  $('saveWithdrawBtn').textContent = 'Simpan Jadwal';
+  $('cancelEditWithdrawBtn').hidden = true;
+  $('withdrawDate').value = getEffectiveToday();
+  $('withdrawAmount').value = '';
+  $('withdrawKind').value = 'modal';
+  $('withdrawFreq').value = 'none';
+  $('withdrawInterval').value = '1';
+  withdrawRecEnd = 'count';
+  $('withdrawEndCount').value = '3';
+  $('withdrawEndUntil').value = '';
+  withdrawWeekdays = new Set();
+  $('withdrawNote').value = '';
+  syncRecurrenceControlsUI();
+  updateWithdrawLivePreview();
+}
+
+function startEditWithdrawPlan(id) {
+  const p = state.withdrawalPlans.find((x) => x.id === id);
+  if (!p) return;
+  editingWithdrawId = id;
+  $('withdrawFormTitle').textContent = 'Edit Rencana Tarik';
+  $('saveWithdrawBtn').textContent = 'Update Jadwal';
+  $('cancelEditWithdrawBtn').hidden = false;
+  $('withdrawDate').value = p.targetDate;
+  $('withdrawAmount').value = p.amount;
+  $('withdrawKind').value = p.kind || 'modal';
+  const rec = p.recurrence || { frequency: 'none' };
+  $('withdrawFreq').value = rec.frequency || 'none';
+  $('withdrawInterval').value = String(rec.interval || 1);
+  withdrawRecEnd = rec.endType || 'count';
+  $('withdrawEndCount').value = String(rec.count || 3);
+  $('withdrawEndUntil').value = rec.until || '';
+  withdrawWeekdays = new Set(Array.isArray(rec.daysOfWeek) ? rec.daysOfWeek : []);
+  $('withdrawNote').value = p.note || '';
+  syncRecurrenceControlsUI();
+  updateWithdrawLivePreview();
+}
+
+function deleteWithdrawPlan(id) {
+  const idx = state.withdrawalPlans.findIndex((x) => x.id === id);
+  if (idx === -1) return;
+  const removed = state.withdrawalPlans[idx];
+  state.withdrawalPlans.splice(idx, 1);
+  if (editingWithdrawId === id) resetWithdrawForm();
+  saveState();
+  renderWithdrawPlansList();
+  runOptimizer();
+  renderCalculatorResults();
+  if (state.activePage === 'porto') renderPortoPage();
+  showToast('Jadwal tarik dihapus', () => {
+    state.withdrawalPlans.splice(idx, 0, removed);
+    saveState();
+    renderWithdrawPlansList();
+    runOptimizer();
+    renderCalculatorResults();
+    if (state.activePage === 'porto') renderPortoPage();
+  });
+}
+
+function updateWithdrawLivePreview() {
+  const plan = buildWithdrawPlanFromForm();
+  $('withdrawAmountFmt').textContent = formatRupiah(plan.amount);
+
+  if (!plan.targetDate || plan.amount <= 0) {
+    $('withdrawLivePreview').textContent = 'Isi tanggal mulai & nominal untuk melihat jadwal & deadline cair.';
+    return;
+  }
+
+  const occs = expandWithdrawalOccurrences(plan, getEffectiveToday(), 365, 5);
+  if (occs.length === 0) {
+    $('withdrawLivePreview').textContent = 'Tanggal tarik sudah lewat.';
+    return;
+  }
+
+  const previewDates = occs
+    .map((o) =>
+      o.isTargetWeekend
+        ? `${formatShortDM(o.targetDate)} (→Jum ${formatShortDM(o.deadlineDate)})`
+        : formatShortDM(o.targetDate)
+    )
+    .join(' · ');
+
+  const totalCountNote =
+    plan.recurrence.frequency !== 'none' && plan.recurrence.endType === 'count'
+      ? `Total ${plan.recurrence.count}x = <b>${formatRupiah(plan.amount * plan.recurrence.count)}</b><br/>`
+      : '';
+
+  $('withdrawLivePreview').innerHTML = `${totalCountNote}Jadwal berikutnya: <b>${escapeHtml(previewDates)}</b>`;
 }
 
 function openWithdrawSheet() {
-  const plan = state.withdrawalPlan;
-  $('withdrawDate').value = plan?.targetDate || getEffectiveToday();
-  $('withdrawAmount').value = plan?.amount || '';
-  $('withdrawKind').value = plan?.kind || 'profit';
-  $('withdrawNote').value = plan?.note || '';
-  $('clearWithdrawBtn').hidden = !plan;
-  updateWithdrawLivePreview();
+  renderWithdrawPlansList();
+  resetWithdrawForm();
   openSheet('withdrawSheet');
 }
 
@@ -1054,10 +1318,14 @@ function openMutationSheet(presetType = 'transfer_profit', presetAmount = '') {
 // ==================== Setting Rendering ====================
 function renderSettingPage() {
   applyTheme(state.theme);
+  document.querySelectorAll('[data-porto-view]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.portoView === (state.portoViewMode || 'card'));
+  });
   $('sortBySelect').value = state.sortBy || 'modal_asc';
   $('minAprEnabled').checked = Boolean(state.minAprEnabled);
   $('minAprValue').value = state.minAprValue || 105;
   $('minAprValueWrap').hidden = !state.minAprEnabled;
+  $('autoCompoundEnabled').checked = Boolean(state.autoCompoundEnabled);
   $('syncPortoEnabled').checked = Boolean(state.syncPortoEnabled);
   $('myTag').value = state.myTag || 'vivi';
   $('todayDate').value = state.todayDate || '';
@@ -1365,36 +1633,65 @@ function bindEvents() {
     openWhatsApp($('reportPreview').textContent)
   );
 
-  // Withdrawal plan sheet
-  ['withdrawDate', 'withdrawAmount', 'withdrawKind'].forEach((id) => {
+  // Withdrawal plan sheet (multi + GCal recurring)
+  $('newWithdrawPlanBtn').addEventListener('click', resetWithdrawForm);
+  $('cancelEditWithdrawBtn').addEventListener('click', resetWithdrawForm);
+  $('withdrawFreq').addEventListener('change', () => {
+    syncRecurrenceControlsUI();
+    updateWithdrawLivePreview();
+  });
+  document.querySelectorAll('[data-rec-end]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      withdrawRecEnd = btn.dataset.recEnd;
+      syncRecurrenceControlsUI();
+      updateWithdrawLivePreview();
+    });
+  });
+  document.querySelectorAll('#withdrawWeekdays .day-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const dow = Number(btn.dataset.dow);
+      if (withdrawWeekdays.has(dow)) withdrawWeekdays.delete(dow);
+      else withdrawWeekdays.add(dow);
+      syncRecurrenceControlsUI();
+      updateWithdrawLivePreview();
+    });
+  });
+  ['withdrawDate', 'withdrawAmount', 'withdrawKind', 'withdrawInterval', 'withdrawEndCount', 'withdrawEndUntil'].forEach((id) => {
     $(id).addEventListener('input', updateWithdrawLivePreview);
   });
   $('withdrawForm').addEventListener('submit', (e) => {
     e.preventDefault();
-    state.withdrawalPlan = {
-      targetDate: $('withdrawDate').value,
-      amount: Number($('withdrawAmount').value) || 0,
-      kind: $('withdrawKind').value,
-      note: $('withdrawNote').value.trim(),
-    };
+    const plan = buildWithdrawPlanFromForm();
+    if (!plan.targetDate || plan.amount <= 0) return;
+
+    if (editingWithdrawId) {
+      const idx = state.withdrawalPlans.findIndex((x) => x.id === editingWithdrawId);
+      if (idx !== -1) state.withdrawalPlans[idx] = plan;
+      showToast('Jadwal tarik diperbarui');
+    } else {
+      state.withdrawalPlans.push(plan);
+      showToast('Jadwal tarik ditambahkan');
+    }
     saveState();
-    closeSheet('withdrawSheet');
+    renderWithdrawPlansList();
+    resetWithdrawForm();
     runOptimizer();
     renderCalculatorResults();
     if (state.activePage === 'porto') renderPortoPage();
-    showToast('Rem saldo penarikan diaktifkan');
   });
   $('clearWithdrawBtn').addEventListener('click', () => {
-    const prev = state.withdrawalPlan;
-    state.withdrawalPlan = null;
+    const prev = state.withdrawalPlans.slice();
+    state.withdrawalPlans = [];
     saveState();
-    closeSheet('withdrawSheet');
+    renderWithdrawPlansList();
+    resetWithdrawForm();
     runOptimizer();
     renderCalculatorResults();
     if (state.activePage === 'porto') renderPortoPage();
-    showToast('Rem saldo dihapus', () => {
-      state.withdrawalPlan = prev;
+    showToast('Semua jadwal tarik dihapus', () => {
+      state.withdrawalPlans = prev;
       saveState();
+      renderWithdrawPlansList();
       runOptimizer();
       renderCalculatorResults();
       if (state.activePage === 'porto') renderPortoPage();
@@ -1428,6 +1725,26 @@ function bindEvents() {
       applyTheme(btn.dataset.themeOpt);
       saveState();
     });
+  });
+
+  document.querySelectorAll('[data-porto-view]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.portoViewMode = btn.dataset.portoView === 'table' ? 'table' : 'card';
+      saveState();
+      renderSettingPage();
+      if (state.activePage === 'porto') renderPortoDealsList();
+      showToast(`Tampilan Portofolio: ${state.portoViewMode === 'table' ? 'Tabel' : 'Card'}`);
+    });
+  });
+
+  $('autoCompoundEnabled').addEventListener('change', (e) => {
+    state.autoCompoundEnabled = e.target.checked;
+    saveState();
+    showToast(
+      state.autoCompoundEnabled
+        ? 'Auto-compound aktif: profit cair otomatis masuk modal'
+        : 'Auto-compound dimatikan'
+    );
   });
 
   $('sortBySelect').addEventListener('change', (e) => {

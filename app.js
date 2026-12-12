@@ -80,6 +80,9 @@ function defaultState() {
     minAprValue: 105,
     autoCompoundEnabled: false,
     syncPortoEnabled: false,
+    nativeAlarmEnabled: true,
+    nativeGroupFilter: 'Dapur Group',
+    nativeSenderFilter: 'Liana 54',
     porto: [],
     mutations: [],
     withdrawalPlans: [], // [{ id, targetDate, amount, kind, note, recurrence }]
@@ -138,12 +141,74 @@ let toastTimer = null;
 let undoCallback = null;
 let deferredInstallPrompt = null;
 
+function syncNativeBridge() {
+  if (!window.DapurNative || typeof window.DapurNative.syncConfig !== 'function') return;
+  try {
+    const hold = computeMultiWithdrawalStatus(
+      state.withdrawalPlans,
+      state.porto,
+      getCurrentCash(),
+      getEffectiveToday()
+    );
+    window.DapurNative.syncConfig(
+      JSON.stringify({
+        alarmEnabled: state.nativeAlarmEnabled !== false,
+        groupFilter: state.nativeGroupFilter ?? 'Dapur Group',
+        senderFilter: state.nativeSenderFilter ?? 'Liana 54',
+        uangGue: Math.max(0, Number(state.uangGue) || 0),
+        saldoBandar: Math.max(0, Number(state.saldoBandar) || 0),
+        myTag: state.myTag || 'vivi',
+        unit: state.unit,
+        minAprEnabled: Boolean(state.minAprEnabled),
+        minAprValue: Number(state.minAprValue) || 105,
+        holdAmount: hold ? Math.round(hold.holdAmount) : 0,
+        holdDeadline: hold ? hold.deadlineDate : '',
+      })
+    );
+  } catch {
+    // Ignore bridge errors
+  }
+}
+
+function pullNativePendingData() {
+  if (!window.DapurNative) return;
+  try {
+    if (typeof window.DapurNative.consumePendingMarketJson === 'function') {
+      const rawMarket = window.DapurNative.consumePendingMarketJson();
+      const incoming = JSON.parse(rawMarket || '[]');
+      if (Array.isArray(incoming) && incoming.length > 0) {
+        const merged = mergeMarketSnapshots(state.marketHistory, incoming);
+        if (merged.addedCount > 0) {
+          state.marketHistory = merged.records;
+          saveState();
+        }
+      }
+    }
+    if (typeof window.DapurNative.consumePendingChat === 'function') {
+      const pendingChat = window.DapurNative.consumePendingChat();
+      if (pendingChat && pendingChat.trim()) {
+        state.groupText = pendingChat.trim();
+        $('groupInput').value = state.groupText;
+        saveState();
+        runParseAndOptimize({ autoSelect: true, captureMarket: true });
+        switchPage('calculator');
+        showToast('Chat dapur dari notifikasi WA otomatis dimuat');
+      }
+    }
+    if (state.activePage === 'setting') renderSettingPage();
+    if (state.activePage === 'porto') renderPortoPage();
+  } catch {
+    // Ignore bridge errors
+  }
+}
+
 function saveState() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
     // Ignore storage quota errors
   }
+  syncNativeBridge();
 }
 
 // ==================== Formatting Helpers ====================
@@ -1331,6 +1396,21 @@ function renderSettingPage() {
   $('todayDate').value = state.todayDate || '';
   $('unitSelect').value = String(state.unit);
   $('marketCountMeta').textContent = `${state.marketHistory.length} slot dapur tersimpan`;
+
+  const nativeSec = $('settingNativeSection');
+  if (nativeSec) {
+    const hasNative = Boolean(window.DapurNative);
+    nativeSec.hidden = !hasNative;
+    if (hasNative) {
+      const granted = Boolean(window.DapurNative.hasNotificationAccess?.());
+      const stEl = $('nativeNotifStatus');
+      stEl.textContent = granted ? 'Izin Notifikasi: Aktif' : 'Izin Notifikasi: Belum diizinkan';
+      stEl.className = granted ? 'is-green' : 'is-warn';
+      $('nativeAlarmEnabled').checked = state.nativeAlarmEnabled !== false;
+      $('nativeGroupFilter').value = state.nativeGroupFilter ?? 'Dapur Group';
+      $('nativeSenderFilter').value = state.nativeSenderFilter ?? 'Liana 54';
+    }
+  }
 }
 
 // ==================== Clipboard & Share Helpers ====================
@@ -1747,6 +1827,27 @@ function bindEvents() {
     );
   });
 
+  // Native Android APK settings
+  $('openNotifPermBtn')?.addEventListener('click', () => {
+    window.DapurNative?.openNotificationAccessSettings?.();
+  });
+  $('nativeAlarmEnabled')?.addEventListener('change', (e) => {
+    state.nativeAlarmEnabled = e.target.checked;
+    saveState();
+    showToast(state.nativeAlarmEnabled ? 'Alarm slot dapur diaktifkan' : 'Alarm slot dapur dimatikan');
+  });
+  $('nativeGroupFilter')?.addEventListener('input', (e) => {
+    state.nativeGroupFilter = e.target.value;
+    saveState();
+  });
+  $('nativeSenderFilter')?.addEventListener('input', (e) => {
+    state.nativeSenderFilter = e.target.value;
+    saveState();
+  });
+  $('testAlarmBtn')?.addEventListener('click', () => {
+    window.DapurNative?.testAlarm?.(state.groupText || '');
+  });
+
   $('sortBySelect').addEventListener('change', (e) => {
     state.sortBy = e.target.value;
     saveState();
@@ -1929,8 +2030,14 @@ function init() {
   runParseAndOptimize({ autoSelect: true, captureMarket: false });
   renderPortoBadge();
   switchPage(state.activePage);
+  syncNativeBridge();
+  pullNativePendingData();
 
-  if ('serviceWorker' in navigator) {
+  window.__dapurOnResume = () => {
+    pullNativePendingData();
+  };
+
+  if ('serviceWorker' in navigator && window.location.hostname !== 'dapur.local') {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 }

@@ -467,6 +467,45 @@
         </div>
       </section>
 
+      <section id="settingNativeSection" class="card" hidden aria-labelledby="setting-native-heading">
+        <h2 id="setting-native-heading" class="card-title">Notifikasi WA &amp; Alarm (Android)</h2>
+        <div class="setting-stack">
+          <div class="info-well">
+            <div>
+              <strong id="nativeNotifStatus">Izin Notifikasi: Belum dicek</strong>
+              <p class="field-help" style="margin-top: 2px;">
+                Wajib aktif agar app bisa otomatis membaca batch dapur dari WhatsApp &amp; merekam Trend APR tanpa export manual.
+              </p>
+            </div>
+            <button id="openNotifPermBtn" class="btn btn-sm btn-primary" type="button">Buka Izin Notifikasi</button>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">Alarm saat slot dapur masuk</div>
+              <p class="field-help">Bunyikan alarm full-screen + rekomendasi APR saat batch baru diposting di grup WA.</p>
+            </div>
+            <label class="switch">
+              <input id="nativeAlarmEnabled" type="checkbox" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="input-grid">
+            <div class="field">
+              <label for="nativeGroupFilter">Filter nama grup WA</label>
+              <input id="nativeGroupFilter" type="text" placeholder="Dapur Group" />
+            </div>
+            <div class="field">
+              <label for="nativeSenderFilter">Filter pengirim</label>
+              <input id="nativeSenderFilter" type="text" placeholder="Liana 54" />
+            </div>
+          </div>
+
+          <button id="testAlarmBtn" class="btn" type="button">Tes Alarm Sekarang</button>
+        </div>
+      </section>
+
       <section class="card" aria-labelledby="setting-market-heading">
         <h2 id="setting-market-heading" class="card-title">Data Trend APR &amp; Backup</h2>
         <div class="setting-stack">

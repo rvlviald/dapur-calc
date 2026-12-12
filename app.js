@@ -71,6 +71,7 @@ function defaultState() {
     groupText: '',
     uangGue: '',
     saldoBandar: '',
+    saldoBandarManual: false,
     myTag: 'reval',
     todayDate: '',
     unit: 1000,
@@ -346,7 +347,27 @@ function switchPage(page) {
   if (page === 'calculator') renderCalculatorResults();
 }
 
-// ==================== Active Withdrawal Helper ====================
+// ==================== Active Withdrawal & Saldo Bandar Helpers ====================
+function getDueAtBandar() {
+  const summary = computePortoSummary(state.porto, getEffectiveToday());
+  const due = summary.dueOrOverdue || [];
+  const total = due.reduce((acc, e) => acc + e.totalCair, 0);
+  return { count: due.length, total };
+}
+
+function syncSaldoBandarFromDue() {
+  if (state.saldoBandarManual) return;
+  const due = getDueAtBandar();
+  const nextVal = due.total > 0 ? String(Math.round(due.total)) : '';
+  if (state.saldoBandar !== nextVal) {
+    state.saldoBandar = nextVal;
+  }
+  const input = $('saldoBandar');
+  if (input && input.value !== nextVal) {
+    input.value = nextVal;
+  }
+}
+
 function getCurrentCash() {
   const uang = Math.max(0, Number(state.uangGue) || 0);
   const bandar = Math.max(0, Number(state.saldoBandar) || 0);
@@ -422,7 +443,8 @@ function runOptimizer() {
 }
 
 function renderCalculatorMeta() {
-  const tag = (state.myTag || 'vivi').trim() || 'vivi';
+  syncSaldoBandarFromDue();
+  const tag = (state.myTag || 'reval').trim() || 'reval';
   const todayLabel = state.todayDate ? formatShortDM(state.todayDate) : 'Hari ini';
   $('calcMetaChip').textContent = `${tag} · ${todayLabel}`;
 
@@ -437,6 +459,29 @@ function renderCalculatorMeta() {
   $('uangGueFmt').textContent = formatRupiah(state.uangGue);
   $('saldoBandarFmt').textContent = formatRupiah(state.saldoBandar);
   $('totalModalInputFmt').textContent = formatRupiah(getCurrentCash());
+
+  const due = getDueAtBandar();
+  const autoHint = $('saldoBandarAutoHint');
+  if (autoHint) {
+    if (due.count > 0 && !state.saldoBandarManual) {
+      autoHint.hidden = false;
+      autoHint.className = 'field-hint is-green';
+      autoHint.textContent = `Otomatis dari ${due.count} dapur jatuh tempo`;
+    } else if (due.count > 0 && state.saldoBandarManual) {
+      autoHint.hidden = false;
+      autoHint.className = 'field-hint';
+      autoHint.innerHTML = `<button type="button" class="chip-btn" id="resetBandarAutoBtn" style="padding:2px 8px;font-size:0.7rem;">Pakai ${due.count} jatuh tempo (${escapeHtml(formatCompactRp(due.total))})</button>`;
+      $('resetBandarAutoBtn')?.addEventListener('click', () => {
+        state.saldoBandarManual = false;
+        syncSaldoBandarFromDue();
+        saveState();
+        runOptimizer();
+        renderCalculatorResults();
+      });
+    } else {
+      autoHint.hidden = true;
+    }
+  }
 
   const syncBtn = $('syncFromPortoBtn');
   syncBtn.hidden = !state.syncPortoEnabled;
@@ -565,13 +610,13 @@ function renderCalculatorResults() {
               <span class="offer-profit wm-num">+${escapeHtml(formatCompactRp(o.profit))}</span>
             </div>
             <div class="offer-meta wm-num">
-              <span>Cair ${escapeHtml(o.cairShort)} · ${o.tenor} hr</span>
+              <span>Cair ${escapeHtml(o.cairShort)} · ${o.tenor} hr · ${escapeHtml(formatCompactRp(o.profitPerDay))}/hr</span>
               ${tags.join('')}
             </div>
           </div>
           <div class="offer-right">
             <span class="apr-badge tier-${tier} wm-num">${escapeHtml(formatPct(o.apr))}/thn</span>
-            <span class="offer-right-sub wm-num">${escapeHtml(formatPct(o.apr / 12))}/bln · ${escapeHtml(formatCompactRp(o.profitPerDay))}/hr</span>
+            <span class="offer-right-sub wm-num">${escapeHtml(formatPct(o.apr / 12))}/bln</span>
           </div>
         </div>
       `;
@@ -802,12 +847,12 @@ function renderPortoPage() {
   $('portoAvgApr').textContent = summary.totalCount > 0 ? `${formatPct(summary.avgApr)}/thn` : '—';
   $('portoAvgAprSub').textContent =
     summary.totalCount > 0
-      ? `${formatPct(summary.avgAprMonthly)}/bln · Aktif ${summary.activeCount > 0 ? formatPct(summary.activeAvgApr) : '—'} (${summary.totalCount} dapur)`
+      ? `${formatPct(summary.avgAprMonthly)}/bln · Aktif ${summary.activeCount > 0 ? formatPct(summary.activeAvgApr) : '—'}`
       : 'Belum ada data investasi';
-  $('portoTotalProfit').textContent = formatRupiah(summary.totalProfit);
+  $('portoTotalProfit').textContent = formatCompactRp(summary.totalProfit);
   $('portoAvgTenor').textContent =
     summary.totalCount > 0
-      ? `Tenor ±${summary.avgTenor.toFixed(1).replace('.', ',')} hr · Est. ${formatCompactRp(summary.activeProfitPerMonth)}/bln`
+      ? `±${summary.avgTenor.toFixed(1).replace('.', ',')} hr · ${summary.totalCount} dapur`
       : 'Tenor rata-rata —';
 
   $('ledgerNetModal').textContent = formatRupiah(ledger.netModalInvestor);
@@ -948,7 +993,7 @@ function renderPortoDealsList() {
                   <span class="offer-profit wm-num">+${escapeHtml(formatCompactRp(e.profit))}</span>
                 </div>
                 <div class="offer-meta wm-num">
-                  <span>${escapeHtml(formatShortDM(e.investDate))} → ${escapeHtml(formatShortDM(e.cairDate))} (${e.tenor} hr)</span>
+                  <span>${escapeHtml(formatShortDM(e.investDate))} → ${escapeHtml(formatShortDM(e.cairDate))} (${e.tenor} hr · ${escapeHtml(formatCompactRp(e.totalCair))})</span>
                   ${e.isCair ? '<span class="tag tag-green">Cair</span>' : isDue ? '<span class="tag tag-warn">Jatuh tempo</span>' : '<span class="tag">Aktif</span>'}
                   ${e.isWeekendCair && !e.isCair ? `<span class="tag tag-warn">Sab/Min</span>` : ''}
                   ${e.note ? `<span class="tag">${escapeHtml(e.note)}</span>` : ''}
@@ -956,7 +1001,7 @@ function renderPortoDealsList() {
               </div>
               <div class="offer-right">
                 <span class="apr-badge tier-${tier} wm-num">${escapeHtml(formatPct(e.apr))}/thn</span>
-                <span class="offer-right-sub wm-num">${escapeHtml(formatPct(e.aprMonthly))}/bln · ${escapeHtml(formatCompactRp(e.totalCair))}</span>
+                <span class="offer-right-sub wm-num">${escapeHtml(formatPct(e.aprMonthly))}/bln</span>
               </div>
             </div>
             <div class="porto-item-actions">
@@ -1562,6 +1607,7 @@ function bindEvents() {
 
   $('saldoBandar').addEventListener('input', (e) => {
     state.saldoBandar = e.target.value;
+    state.saldoBandarManual = e.target.value !== '';
     saveState();
     runOptimizer();
     renderCalculatorResults();

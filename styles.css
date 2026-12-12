@@ -724,14 +724,16 @@ select:focus {
   flex-direction: column;
   align-items: flex-end;
   gap: 3px;
+  min-width: 88px;
 }
 
 .apr-badge {
-  font-size: 0.88rem;
+  font-size: 0.84rem;
   font-weight: 600;
   padding: 3px 8px;
   border-radius: var(--radius-xs);
   line-height: 1.25;
+  white-space: nowrap;
 }
 
 .apr-badge.tier-low { color: var(--apr-low); background: var(--apr-low-bg); }
@@ -740,8 +742,10 @@ select:focus {
 .apr-badge.tier-top { color: var(--apr-top); background: var(--apr-top-bg); }
 
 .offer-right-sub {
-  font-size: 0.72rem;
-  color: var(--wm-muted);
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--wm-text-secondary);
+  white-space: nowrap;
 }
 
 .tag {
@@ -853,23 +857,19 @@ select:focus {
 }
 
 .figure-lead {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 10px 14px;
-  padding: 16px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   border-bottom: 1px solid var(--wm-border);
 }
 
 .figure-lead-main {
+  padding: 14px 16px;
   min-width: 0;
-  flex: 1 1 160px;
 }
 
 .figure-lead-side {
-  text-align: right;
-  flex: 0 1 auto;
+  padding: 14px 16px;
+  border-left: 1px solid var(--wm-border);
   min-width: 0;
 }
 
@@ -882,17 +882,19 @@ select:focus {
 
 .figure-hero {
   display: block;
-  font-size: 1.48rem;
+  font-size: 1.25rem;
   font-weight: 600;
   letter-spacing: -0.02em;
-  line-height: 1.15;
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .figure-val {
   display: inline-block;
-  font-size: 1.05rem;
+  font-size: 1.02rem;
   font-weight: 600;
   line-height: 1.25;
+  white-space: nowrap;
 }
 
 .figure-meta {
@@ -1351,7 +1353,16 @@ select:focus {
 }
 
 .figure-grid-3 .figure-cell {
-  padding: 12px 12px;
+  padding: 12px 10px;
+  min-width: 0;
+}
+
+.figure-grid-3 .figure-val {
+  font-size: 0.9rem;
+}
+
+.figure-grid-3 .figure-meta {
+  font-size: 0.7rem;
 }
 
 .figure-grid-3 .figure-cell + .figure-cell {

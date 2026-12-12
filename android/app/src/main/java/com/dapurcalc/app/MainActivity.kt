@@ -3,7 +3,10 @@ package com.dapurcalc.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -237,6 +240,27 @@ class MainActivity : Activity() {
         fun clearAlarmAudio() {
             runCatching { File(filesDir, "custom_alarm_audio").delete() }
             DapurPrefs.clearAlarmAudio(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun readClipboard(): String {
+            return runCatching {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = cm.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0).coerceToText(this@MainActivity)?.toString().orEmpty()
+                } else {
+                    ""
+                }
+            }.getOrDefault("")
+        }
+
+        @JavascriptInterface
+        fun writeClipboard(text: String) {
+            runCatching {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Dapur Calc", text))
+            }
         }
 
         @JavascriptInterface

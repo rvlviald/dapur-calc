@@ -1453,6 +1453,11 @@ function renderSettingPage() {
 // ==================== Clipboard & Share Helpers ====================
 async function copyText(text, successMsg) {
   if (!text) return;
+  if (window.DapurNative && typeof window.DapurNative.writeClipboard === 'function') {
+    window.DapurNative.writeClipboard(text);
+    showToast(successMsg);
+    return;
+  }
   try {
     await navigator.clipboard.writeText(text);
     showToast(successMsg);
@@ -1511,7 +1516,12 @@ function bindEvents() {
 
   $('pasteBtn').addEventListener('click', async () => {
     try {
-      const text = await navigator.clipboard.readText();
+      let text = '';
+      if (window.DapurNative && typeof window.DapurNative.readClipboard === 'function') {
+        text = window.DapurNative.readClipboard() || '';
+      } else {
+        text = await navigator.clipboard.readText();
+      }
       if (!text) {
         showToast('Clipboard kosong');
         return;

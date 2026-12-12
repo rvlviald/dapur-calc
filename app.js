@@ -736,15 +736,20 @@ function renderNeedsAttention(summary, ledger) {
     `);
   }
 
-  // 3. Active withdrawal plan
+  // 3. Active withdrawal plan — only surface in Perlu Konfirmasi when urgent (shortfall or within 2 days)
   const hold = getWithdrawalStatus();
-  if (hold) {
+  const planBtn = $('openWithdrawPlanBtn');
+  if (planBtn) {
+    const cnt = (state.withdrawalPlans || []).length;
+    planBtn.textContent = cnt > 0 ? `Rencana Tarik Dana (${cnt})` : 'Rencana Tarik Dana';
+  }
+  if (hold && (hold.shortfall > 0 || hold.daysLeft <= 2)) {
     const statusTxt =
       hold.shortfall > 0
         ? `Kurang ${formatRupiah(hold.shortfall)} · deadline ${formatShortDM(hold.deadlineDate)}`
-        : hold.holdAmount > 0
-          ? `Tahan ${formatRupiah(hold.holdAmount)} · deadline ${formatShortDM(hold.deadlineDate)}`
-          : `Aman dari dapur cair (${formatRupiah(hold.incomingBeforeDeadline)})`;
+        : hold.daysLeft <= 0
+          ? `Hari ini jadwal tarik · deadline ${formatShortDM(hold.deadlineDate)}`
+          : `Tinggal ${hold.daysLeft}h lagi · deadline ${formatShortDM(hold.deadlineDate)}`;
     items.push(`
       <div class="attention-item">
         <div class="attention-item-text">

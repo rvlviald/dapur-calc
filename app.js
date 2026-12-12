@@ -2,52 +2,123 @@ import {
   parseGroupMessage,
   buildReplyText,
   buildMyLinesOnly,
-  normalizeDate,
   formatISODate,
-  formatShortDate,
+  normalizeDate,
+  isWeekendDate,
+  prevBusinessDayISO,
 } from './parser.js';
 import { optimizeSelection, computeSummary } from './optimizer.js';
-import { enrichPortoEntry, computePortoSummary } from './porto.js';
+import {
+  enrichPortoEntry,
+  computePortoSummary,
+  computeInvestorLedger,
+  computeWithdrawalStatus,
+  buildInvestorReport,
+} from './porto.js';
+import {
+  getAprTier,
+  mergeMarketSnapshots,
+  extractSnapshotsFromOffers,
+  parseWhatsAppChatHistory,
+  computeMarketTrend,
+} from './market.js';
 
-const STORAGE_KEY = 'dapurCalcStateV1';
-const PORTO_STORAGE_KEY = 'dapurCalcPortoV1';
-const idFormatter = new Intl.NumberFormat('id-ID');
+const STORAGE_KEY = 'dapur_calc_state_v2';
+const LEGACY_STORAGE_KEY = 'dapur_calc_state_v1';
 
-function getDeviceTodayISO() {
+const PAGE_META = {
+  calculator: {
+    title: 'Calculator',
+    subtitle: 'Scale APR tahunan, rem saldo & balasan grup',
+  },
+  porto: {
+    title: 'Portofolio',
+    subtitle: 'Rata-rata interest, trend pasar & kas investor',
+  },
+  setting: {
+    title: 'Setting',
+    subtitle: 'Tema, urutan, modul calculator & data offline',
+  },
+};
+
+const SORT_LABELS = {
+  modal_asc: 'Urut: Modal terkecil',
+  modal_desc: 'Urut: Modal terbesar',
+  apr_desc: 'Urut: APR tertinggi',
+  tenor_asc: 'Urut: Tenor terpendek',
+};
+
+const MUTATION_LABELS = {
+  transfer_profit: 'TF Profit ke Investor',
+  topup: 'Top-up Modal (+)',
+  withdraw_modal: 'Tarik Modal (-)',
+  compound_profit: 'Compounding (Profit → Modal)',
+};
+
+const $ = (id) => document.getElementById(id);
+
+function getSystemTodayISO() {
   return formatISODate(normalizeDate(new Date()));
 }
 
-function loadState() {
-  const defaults = {
+function defaultState() {
+  return {
+    activePage: 'calculator',
+    theme: 'dark', // 'dark' | 'light' | 'system'
+    groupText: '',
     uangGue: '',
     saldoBandar: '',
     myTag: 'vivi',
-    today: getDeviceTodayISO(),
-    mode: 'perDay',
-    unitMultiplier: 1000,
-    rawText: '',
-    activePage: 'calculator',
+    todayDate: '',
+    unit: 1000,
+    mode: 'perDay', // 'perDay' | 'total'
+    sortBy: 'modal_asc', // 'modal_asc' | 'modal_desc' | 'apr_desc' | 'tenor_asc'
+    minAprEnabled: false,
+    minAprValue: 105,
+    syncPortoEnabled: false,
+    porto: [],
+    mutations: [],
+    withdrawalPlan: null, // { targetDate, amount, kind, note }
+    marketHistory: [], // [{ date, modal, profit, cairDate, tenor, apr }]
+    trendGranularity: 'week', // 'week' | 'day'
+    portoSubtab: 'deals', // 'deals' | 'mutations'
+    portoFilter: 'all', // 'all' | 'pending' | 'cair'
+    reportPeriod: 'month',
+    reportCustomStart: '',
+    reportCustomEnd: '',
   };
+}
+
+function loadState() {
+  const base = defaultState();
   try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+    const raw =
+      localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
+    if (!raw) return base;
+    const parsed = JSON.parse(raw);
     return {
-      ...defaults,
-      ...saved,
-      // Always default to today's date on load so interest/tenor starts from the calculation day
-      today: defaults.today,
-      myTag: saved.myTag || defaults.myTag,
-      unitMultiplier: Number(saved.unitMultiplier) === 1 ? 1 : 1000,
-      mode: saved.mode === 'total' ? 'total' : 'perDay',
-      activePage: ['calculator', 'porto', 'setting'].includes(saved.activePage)
-        ? saved.activePage
-        : 'calculator',
+      ...base,
+      ...parsed,
+      porto: Array.isArray(parsed.porto) ? parsed.porto : [],
+      mutations: Array.isArray(parsed.mutations) ? parsed.mutations : [],
+      marketHistory: Array.isArray(parsed.marketHistory) ? parsed.marketHistory : [],
+      unit: parsed.unit === 1 ? 1 : 1000,
+      minAprValue: Number(parsed.minAprValue) > 0 ? Number(parsed.minAprValue) : 105,
     };
   } catch {
-    return defaults;
+    return base;
   }
 }
 
-function saveState(state) {
+let state = loadState();
+let parsedResult = { today: getSystemTodayISO(), myTag: state.myTag, offers: [] };
+let selectedIds = new Set();
+let editingPortoId = null;
+let toastTimer = null;
+let undoCallback = null;
+let deferredInstallPrompt = null;
+
+function saveState() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
@@ -55,1095 +126,1496 @@ function saveState(state) {
   }
 }
 
-function loadPorto() {
-  try {
-    const arr = JSON.parse(localStorage.getItem(PORTO_STORAGE_KEY) || '[]');
-    return Array.isArray(arr) ? arr : [];
-  } catch {
-    return [];
+// ==================== Formatting Helpers ====================
+function formatRupiah(rawValue, unit = state.unit) {
+  const rp = Math.round((Number(rawValue) || 0) * unit);
+  const sign = rp < 0 ? '-' : '';
+  return `${sign}Rp ${Math.abs(rp).toLocaleString('id-ID')}`;
+}
+
+function formatCompactRp(rawValue, unit = state.unit) {
+  const rp = Math.round((Number(rawValue) || 0) * unit);
+  const abs = Math.abs(rp);
+  const sign = rp < 0 ? '-' : '';
+  if (abs >= 1_000_000) {
+    const jt = abs / 1_000_000;
+    const str = Number.isInteger(jt) ? String(jt) : jt.toFixed(2).replace(/\.?0+$/, '').replace('.', ',');
+    return `${sign}Rp ${str} jt`;
   }
-}
-
-function savePorto(entries) {
-  try {
-    localStorage.setItem(PORTO_STORAGE_KEY, JSON.stringify(entries));
-  } catch {
-    // Ignore storage quota errors
+  if (abs >= 1_000) {
+    return `${sign}Rp ${Math.round(abs / 1_000).toLocaleString('id-ID')} rb`;
   }
+  return `${sign}Rp ${abs.toLocaleString('id-ID')}`;
 }
 
-function formatRupiah(amountInUnits, unitMultiplier) {
-  const full = Math.round((Number(amountInUnits) || 0) * unitMultiplier);
-  const sign = full < 0 ? '-' : '';
-  return `${sign}Rp ${idFormatter.format(Math.abs(full))}`;
+function formatPct(val, decimals = 1) {
+  return `${(Number(val) || 0).toFixed(decimals).replace('.', ',')}%`;
 }
 
-function formatShortRupiah(amountInUnits, unitMultiplier) {
-  const full = Math.round((Number(amountInUnits) || 0) * unitMultiplier);
-  if (Math.abs(full) >= 1_000_000) {
-    const jt = (full / 1_000_000).toFixed(1).replace(/\.0$/, '').replace('.', ',');
-    return `Rp ${jt} jt`;
-  }
-  return formatRupiah(amountInUnits, unitMultiplier);
+function formatShortDM(iso) {
+  if (!iso) return '—';
+  const [, m, d] = String(iso).split('-');
+  return d && m ? `${d}/${m}` : iso;
 }
 
-function formatPercent(ratio) {
-  return `${(ratio * 100).toFixed(2).replace('.', ',')}%`;
+function getEffectiveToday() {
+  return state.todayDate || getSystemTodayISO();
 }
 
-function formatYieldDailyAndAnnual(yieldPerDay) {
-  return `${formatPercent(yieldPerDay)}/hr (~${formatPercent(yieldPerDay * 365)}/thn)`;
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
-// DOM references
-const els = {
-  // Navigation & pages
-  navTabs: document.querySelectorAll('.nav-tab'),
-  pageCalculator: document.getElementById('pageCalculator'),
-  pagePorto: document.getElementById('pagePorto'),
-  pageSetting: document.getElementById('pageSetting'),
-  portoNavBadge: document.getElementById('portoNavBadge'),
-  stickySummary: document.getElementById('stickySummary'),
-  goSettingChip: document.getElementById('goSettingChip'),
-  calcMetaChip: document.getElementById('calcMetaChip'),
+// ==================== Toast with Undo (Vault Rule 5.5) ====================
+function showToast(message, onUndo = null) {
+  const el = $('toast');
+  const msgEl = $('toastMsg');
+  const undoBtn = $('toastUndoBtn');
 
-  // Calculator
-  groupInput: document.getElementById('groupInput'),
-  pasteBtn: document.getElementById('pasteBtn'),
-  clearBtn: document.getElementById('clearBtn'),
-  uangGue: document.getElementById('uangGue'),
-  saldoBandar: document.getElementById('saldoBandar'),
-  uangGueFmt: document.getElementById('uangGueFmt'),
-  saldoBandarFmt: document.getElementById('saldoBandarFmt'),
-  totalModalInputFmt: document.getElementById('totalModalInputFmt'),
-  unitLabel1: document.getElementById('unitLabel1'),
-  unitLabel2: document.getElementById('unitLabel2'),
-  modePerDay: document.getElementById('modePerDay'),
-  modeTotal: document.getElementById('modeTotal'),
-  recalcBtn: document.getElementById('recalcBtn'),
-  calcEmptyGuide: document.getElementById('calcEmptyGuide'),
-  calcResultsWrap: document.getElementById('calcResultsWrap'),
-  statusBanner: document.getElementById('statusBanner'),
-  offersCount: document.getElementById('offersCount'),
-  offersBudgetBadge: document.getElementById('offersBudgetBadge'),
-  offersList: document.getElementById('offersList'),
-  replyPreview: document.getElementById('replyPreview'),
-  saveSelectedToPortoBtn: document.getElementById('saveSelectedToPortoBtn'),
-  copyGroupBtn: document.getElementById('copyGroupBtn'),
-  shareWaBtn: document.getElementById('shareWaBtn'),
-  copyMineBtn: document.getElementById('copyMineBtn'),
-  summaryTopup: document.getElementById('summaryTopup'),
-  copyTopupBtn: document.getElementById('copyTopupBtn'),
-  summaryModal: document.getElementById('summaryModal'),
-  summaryTransferBandar: document.getElementById('summaryTransferBandar'),
-  summaryProfitDay: document.getElementById('summaryProfitDay'),
-  summaryProfitTotal: document.getElementById('summaryProfitTotal'),
-  summarySisa: document.getElementById('summarySisa'),
+  msgEl.textContent = message;
+  undoCallback = typeof onUndo === 'function' ? onUndo : null;
+  undoBtn.hidden = !undoCallback;
+  el.hidden = false;
 
-  // Porto
-  portoActiveCount: document.getElementById('portoActiveCount'),
-  portoActiveModal: document.getElementById('portoActiveModal'),
-  portoActiveProfit: document.getElementById('portoActiveProfit'),
-  portoActiveCair: document.getElementById('portoActiveCair'),
-  portoCairCount: document.getElementById('portoCairCount'),
-  portoCairModal: document.getElementById('portoCairModal'),
-  portoCairProfit: document.getElementById('portoCairProfit'),
-  portoCairTotal: document.getElementById('portoCairTotal'),
-  portoTotalCount: document.getElementById('portoTotalCount'),
-  portoTotalModal: document.getElementById('portoTotalModal'),
-  portoTotalProfit: document.getElementById('portoTotalProfit'),
-  portoAvgYield: document.getElementById('portoAvgYield'),
-  portoForm: document.getElementById('portoForm'),
-  portoCancelEditBtn: document.getElementById('portoCancelEditBtn'),
-  portoInvestDate: document.getElementById('portoInvestDate'),
-  portoCairDate: document.getElementById('portoCairDate'),
-  portoModal: document.getElementById('portoModal'),
-  portoProfit: document.getElementById('portoProfit'),
-  portoModalFmt: document.getElementById('portoModalFmt'),
-  portoProfitFmt: document.getElementById('portoProfitFmt'),
-  portoUnitLabel1: document.getElementById('portoUnitLabel1'),
-  portoUnitLabel2: document.getElementById('portoUnitLabel2'),
-  portoNote: document.getElementById('portoNote'),
-  portoIsCair: document.getElementById('portoIsCair'),
-  portoLivePreview: document.getElementById('portoLivePreview'),
-  portoSubmitBtn: document.getElementById('portoSubmitBtn'),
-  portoFilterPills: document.querySelectorAll('.filter-pill'),
-  portoList: document.getElementById('portoList'),
-
-  // Setting
-  myTag: document.getElementById('myTag'),
-  todayDate: document.getElementById('todayDate'),
-  resetTodayBtn: document.getElementById('resetTodayBtn'),
-  unitSelect: document.getElementById('unitSelect'),
-  exportDataBtn: document.getElementById('exportDataBtn'),
-  importDataBtn: document.getElementById('importDataBtn'),
-  importFileInput: document.getElementById('importFileInput'),
-  clearPortoBtn: document.getElementById('clearPortoBtn'),
-
-  // Global
-  installBtn: document.getElementById('installBtn'),
-  toast: document.getElementById('toast'),
-};
-
-const state = loadState();
-let portoEntries = loadPorto();
-let portoFilter = 'all';
-let editingPortoId = null;
-
-let manualSelectedIds = null;
-let currentOffers = [];
-let currentSelectedIds = new Set();
-let deferredInstallPrompt = null;
-let toastTimer = null;
-
-function showToast(message) {
-  els.toast.textContent = message;
-  els.toast.hidden = false;
-  clearTimeout(toastTimer);
+  if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
-    els.toast.hidden = true;
-  }, 2200);
+    el.hidden = true;
+    undoCallback = null;
+  }, undoCallback ? 5500 : 2800);
 }
 
-async function copyToClipboard(text) {
-  if (!text) return false;
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback below
-  }
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.setAttribute('readonly', '');
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  let ok = false;
-  try {
-    ok = document.execCommand('copy');
-  } catch {
-    ok = false;
-  }
-  document.body.removeChild(ta);
-  return ok;
-}
+// ==================== Theme Management ====================
+function applyTheme(pref) {
+  state.theme = pref || 'dark';
+  const eff =
+    state.theme === 'system'
+      ? window.matchMedia('(prefers-color-scheme: light)').matches
+        ? 'light'
+        : 'dark'
+      : state.theme;
+  document.documentElement.setAttribute('data-theme', eff);
 
-// ==================== PAGE NAVIGATION ====================
-
-function switchPage(page) {
-  state.activePage = page;
-  saveState(state);
-
-  els.pageCalculator.hidden = page !== 'calculator';
-  els.pagePorto.hidden = page !== 'porto';
-  els.pageSetting.hidden = page !== 'setting';
-
-  const showSticky = page === 'calculator' && Boolean(state.rawText.trim());
-  els.stickySummary.hidden = !showSticky;
-  document.body.classList.toggle('no-sticky-footer', !showSticky);
-
-  for (const tab of els.navTabs) {
-    const isActive = tab.dataset.page === page;
-    tab.classList.toggle('active', isActive);
-    tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
-  }
-
-  if (page === 'porto') {
-    renderPorto();
-  }
-}
-
-// ==================== CALCULATOR ====================
-
-function syncInputsFromState() {
-  els.groupInput.value = state.rawText;
-  els.uangGue.value = state.uangGue;
-  els.saldoBandar.value = state.saldoBandar;
-  els.myTag.value = state.myTag;
-  els.todayDate.value = state.today;
-  els.unitSelect.value = String(state.unitMultiplier);
-  els.modePerDay.classList.toggle('active', state.mode === 'perDay');
-  els.modeTotal.classList.toggle('active', state.mode === 'total');
-
-  const unitText = state.unitMultiplier === 1000 ? '(×1.000)' : '(×1)';
-  els.unitLabel1.textContent = unitText;
-  els.unitLabel2.textContent = unitText;
-  els.portoUnitLabel1.textContent = unitText;
-  els.portoUnitLabel2.textContent = unitText;
-
-  const tag = (state.myTag || 'vivi').trim() || 'vivi';
-  const shortToday = formatShortDate(normalizeDate(state.today));
-  els.calcMetaChip.textContent = `Tag: ${tag} • ${shortToday}`;
-
-  updateMoneyHints();
-}
-
-function updateMoneyHints() {
-  const uang = Math.max(0, Number(state.uangGue) || 0);
-  const saldo = Math.max(0, Number(state.saldoBandar) || 0);
-  els.uangGueFmt.textContent = formatRupiah(uang, state.unitMultiplier);
-  els.saldoBandarFmt.textContent = formatRupiah(saldo, state.unitMultiplier);
-  els.totalModalInputFmt.textContent = formatRupiah(uang + saldo, state.unitMultiplier);
-}
-
-function sortOffersForDisplay(offers) {
-  return [...offers].sort((a, b) => {
-    const groupA = a.available ? 0 : a.isMine ? 1 : 2;
-    const groupB = b.available ? 0 : b.isMine ? 1 : 2;
-    if (groupA !== groupB) return groupA - groupB;
-    if (b.profitPerDay !== a.profitPerDay) return b.profitPerDay - a.profitPerDay;
-    if (b.yieldPerDay !== a.yieldPerDay) return b.yieldPerDay - a.yieldPerDay;
-    return b.modal - a.modal;
+  document.querySelectorAll('[data-theme-opt]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.themeOpt === state.theme);
   });
 }
 
-function renderCalculator() {
-  const hasText = Boolean(state.rawText && state.rawText.trim());
-  els.calcEmptyGuide.hidden = hasText;
-  els.calcResultsWrap.hidden = !hasText;
-  const showSticky = state.activePage === 'calculator' && hasText;
-  els.stickySummary.hidden = !showSticky;
-  document.body.classList.toggle('no-sticky-footer', !showSticky);
+// ==================== Navigation ====================
+function switchPage(page) {
+  if (!PAGE_META[page]) page = 'calculator';
+  state.activePage = page;
+  saveState();
 
-  if (!hasText) {
-    currentOffers = [];
-    currentSelectedIds = new Set();
-    els.offersList.innerHTML = '';
-    els.replyPreview.innerHTML = '';
-    els.offersCount.textContent = '0';
-    return;
-  }
+  $('pageCalculator').hidden = page !== 'calculator';
+  $('pagePorto').hidden = page !== 'porto';
+  $('pageSetting').hidden = page !== 'setting';
 
-  const uangGue = Math.max(0, Number(state.uangGue) || 0);
-  const saldoBandar = Math.max(0, Number(state.saldoBandar) || 0);
-  const myTag = (state.myTag || 'vivi').trim() || 'vivi';
-  const today = state.today || getDeviceTodayISO();
+  const meta = PAGE_META[page];
+  $('pageTitle').textContent = meta.title;
+  $('pageSubtitle').textContent = meta.subtitle;
 
-  const parsed = parseGroupMessage(state.rawText, { today, myTag });
-  currentOffers = sortOffersForDisplay(parsed.offers);
+  document.querySelectorAll('.bottom-nav-btn').forEach((btn) => {
+    const active = btn.dataset.page === page;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
 
-  let summary;
-  if (manualSelectedIds === null) {
-    const opt = optimizeSelection(currentOffers, {
-      uangGue,
-      saldoBandar,
-      mode: state.mode,
-    });
-    currentSelectedIds = opt.selectedIds;
-    summary = opt.summary;
-  } else {
-    const validIds = new Set(
-      currentOffers.filter((o) => o.available).map((o) => o.id)
-    );
-    currentSelectedIds = new Set(
-      [...manualSelectedIds].filter((id) => validIds.has(id))
-    );
-    const chosen = currentOffers.filter((o) => currentSelectedIds.has(o.id));
-    summary = computeSummary(chosen, { uangGue, saldoBandar });
-  }
+  const showSticky = page === 'calculator' && parsedResult.offers.length > 0;
+  $('stickySummary').hidden = !showSticky;
+  document.body.classList.toggle('no-sticky', !showSticky);
 
-  renderStatusBanner(currentOffers, summary);
-  renderOffersList(currentOffers, currentSelectedIds, summary);
-  renderReplyPreview(state.rawText, currentOffers, currentSelectedIds, myTag);
-  renderSummaryBar(summary);
+  if (page === 'porto') renderPortoPage();
+  if (page === 'setting') renderSettingPage();
+  if (page === 'calculator') renderCalculatorResults();
 }
 
-function renderStatusBanner(offers, summary) {
-  const availableCount = offers.filter((o) => o.available && !o.isWeird).length;
-  const banner = els.statusBanner;
-  banner.className = 'status-banner';
+// ==================== Active Withdrawal Helper ====================
+function getCurrentCash() {
+  const uang = Math.max(0, Number(state.uangGue) || 0);
+  const bandar = Math.max(0, Number(state.saldoBandar) || 0);
+  return uang + bandar;
+}
 
-  if (offers.length === 0) {
+function getWithdrawalStatus() {
+  return computeWithdrawalStatus(
+    state.withdrawalPlan,
+    state.porto,
+    getCurrentCash(),
+    getEffectiveToday()
+  );
+}
+
+// ==================== Calculator Logic ====================
+function sortOffers(offers) {
+  const list = offers.slice();
+  const by = state.sortBy || 'modal_asc';
+  list.sort((a, b) => {
+    // Available offers first, taken offers below
+    if (a.available !== b.available) return a.available ? -1 : 1;
+    if (by === 'modal_asc') return a.modal - b.modal || b.apr - a.apr;
+    if (by === 'modal_desc') return b.modal - a.modal || b.apr - a.apr;
+    if (by === 'apr_desc') return b.apr - a.apr || a.modal - b.modal;
+    if (by === 'tenor_asc') return a.tenor - b.tenor || b.apr - a.apr;
+    return a.lineIndex - b.lineIndex;
+  });
+  return list;
+}
+
+function runParseAndOptimize({ autoSelect = true, captureMarket = true } = {}) {
+  const today = getEffectiveToday();
+  parsedResult = parseGroupMessage(state.groupText, {
+    today,
+    myTag: state.myTag || 'vivi',
+  });
+
+  // Auto-capture market snapshots (strictly additive + dedup)
+  if (captureMarket && parsedResult.offers.length > 0) {
+    const snaps = extractSnapshotsFromOffers(parsedResult.offers, today);
+    if (snaps.length > 0) {
+      const merged = mergeMarketSnapshots(state.marketHistory, snaps);
+      if (merged.addedCount > 0) {
+        state.marketHistory = merged.records;
+        saveState();
+      }
+    }
+  }
+
+  if (autoSelect) {
+    runOptimizer();
+  } else {
+    // Keep only valid available IDs
+    const valid = new Set(parsedResult.offers.filter((o) => o.available).map((o) => o.id));
+    selectedIds = new Set([...selectedIds].filter((id) => valid.has(id)));
+  }
+
+  renderCalculatorResults();
+}
+
+function runOptimizer() {
+  const hold = getWithdrawalStatus();
+  const res = optimizeSelection(parsedResult.offers, {
+    uangGue: Number(state.uangGue) || 0,
+    saldoBandar: Number(state.saldoBandar) || 0,
+    mode: state.mode,
+    minApr: state.minAprEnabled ? state.minAprValue : 0,
+    holdAmount: hold ? hold.holdAmount : 0,
+    holdDeadline: hold ? hold.deadlineDate : null,
+  });
+  selectedIds = res.selectedIds;
+}
+
+function renderCalculatorMeta() {
+  const tag = (state.myTag || 'vivi').trim() || 'vivi';
+  const todayLabel = state.todayDate ? formatShortDM(state.todayDate) : 'Hari ini';
+  $('calcMetaChip').textContent = `${tag} · ${todayLabel}`;
+
+  const unitLabel = state.unit === 1 ? '(×1)' : '(×1.000)';
+  ['unitLabel1', 'unitLabel2', 'portoUnitLabel1', 'portoUnitLabel2', 'withdrawUnitLabel', 'mutationUnitLabel'].forEach(
+    (id) => {
+      const el = $(id);
+      if (el) el.textContent = unitLabel;
+    }
+  );
+
+  $('uangGueFmt').textContent = formatRupiah(state.uangGue);
+  $('saldoBandarFmt').textContent = formatRupiah(state.saldoBandar);
+  $('totalModalInputFmt').textContent = formatRupiah(getCurrentCash());
+
+  const syncBtn = $('syncFromPortoBtn');
+  syncBtn.hidden = !state.syncPortoEnabled;
+}
+
+function renderHoldBanner() {
+  const banner = $('calcHoldBanner');
+  const hold = getWithdrawalStatus();
+  if (!hold) {
     banner.hidden = true;
     return;
   }
 
   banner.hidden = false;
-  if (summary.exceedsCapacity) {
-    banner.classList.add('is-danger');
-    banner.textContent = 'Modal melebihi uang + saldo bandar.';
-    return;
-  }
+  banner.className = `hold-banner ${hold.shortfall > 0 ? 'is-danger' : hold.holdAmount > 0 ? 'is-warn' : 'is-safe'}`;
 
-  if (summary.count === 0) {
-    if (availableCount === 0) {
-      banner.classList.add('is-warn');
-      banner.textContent = 'Belum ada dapur tersedia yang siap diambil.';
-    } else {
-      banner.classList.add('is-warn');
-      banner.textContent =
-        'Uang + saldo bandar belum cukup buat ambil dapur yang tersedia.';
-    }
-    return;
-  }
+  const wkNote = hold.isTargetWeekend
+    ? ` (Sabtu/Minggu → deadline cair ${formatShortDM(hold.deadlineDate)})`
+    : ` (deadline cair ${formatShortDM(hold.deadlineDate)})`;
 
-  const profitDayTxt = formatShortRupiah(
-    summary.totalProfitPerDay,
-    state.unitMultiplier
-  );
-  const topupTxt =
-    summary.topup === 0
-      ? 'tidak perlu topup'
-      : `topup ${formatShortRupiah(summary.topup, state.unitMultiplier)}`;
-  banner.textContent = `Ambil ${summary.count} dapur, profit ${profitDayTxt}/hari, ${topupTxt}.`;
+  const statusLine =
+    hold.shortfall > 0
+      ? `Kurang ${formatRupiah(hold.shortfall)} — tahan dana & hindari dapur cair lewat ${formatShortDM(hold.deadlineDate)}.`
+      : hold.holdAmount > 0
+        ? `Tahan ${formatRupiah(hold.holdAmount)} untuk dapur cair > ${formatShortDM(hold.deadlineDate)}. Dapur cair ≤ ${formatShortDM(hold.deadlineDate)} tetap boleh muter.`
+        : `Aman — dapur aktif yang cair ≤ ${formatShortDM(hold.deadlineDate)} (${formatRupiah(hold.incomingBeforeDeadline)}) sudah mencukupi.`;
+
+  banner.innerHTML = `
+    <div class="hold-banner-row">
+      <div>
+        <div class="hold-banner-title">Rem Penarikan: ${escapeHtml(formatRupiah(hold.amount))} · ${escapeHtml(formatShortDM(hold.targetDate))}${escapeHtml(wkNote)}</div>
+        <div class="hold-banner-meta">${escapeHtml(statusLine)}</div>
+      </div>
+      <button class="btn btn-xs" type="button" id="calcEditHoldBtn">Atur</button>
+    </div>
+  `;
+
+  $('calcEditHoldBtn').addEventListener('click', () => openWithdrawSheet());
 }
 
-function renderOffersList(offers, selectedIds, summary) {
-  els.offersCount.textContent = String(offers.length);
+function renderCalculatorResults() {
+  renderCalculatorMeta();
+  renderHoldBanner();
 
-  const remaining = summary.capacity - summary.totalModal;
-  els.offersBudgetBadge.classList.toggle('is-short', remaining < 0);
-  if (remaining < 0) {
-    els.offersBudgetBadge.textContent = `Kurang: ${formatRupiah(
-      Math.abs(remaining),
-      state.unitMultiplier
-    )}`;
-  } else {
-    els.offersBudgetBadge.textContent = `Sisa uang: ${formatRupiah(
-      remaining,
-      state.unitMultiplier
-    )}`;
-  }
+  const offers = parsedResult.offers;
+  const hasOffers = offers.length > 0;
+  $('calcEmptyGuide').hidden = hasOffers;
+  $('calcResultsWrap').hidden = !hasOffers;
 
-  els.offersList.innerHTML = '';
+  const showSticky = state.activePage === 'calculator' && hasOffers;
+  $('stickySummary').hidden = !showSticky;
+  document.body.classList.toggle('no-sticky', !showSticky);
 
-  if (offers.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'empty-state';
-    empty.textContent = state.rawText.trim()
-      ? 'Tidak ditemukan baris dapur di teks ini.'
-      : 'Tempel chat grup di atas buat lihat ranking dapur terbaik.';
-    els.offersList.appendChild(empty);
-    return;
-  }
+  if (!hasOffers) return;
 
-  const frag = document.createDocumentFragment();
-  for (const offer of offers) {
-    const isSelected = selectedIds.has(offer.id);
-    const card = document.createElement('label');
-    card.className = 'offer-card';
-    if (isSelected) card.classList.add('is-selected');
-    if (!offer.available) {
-      card.classList.add(offer.isMine ? 'is-mine' : 'is-taken');
-    }
+  $('activeSortLabel').textContent = SORT_LABELS[state.sortBy] || SORT_LABELS.modal_asc;
+  $('modePerDay').classList.toggle('active', state.mode === 'perDay');
+  $('modeTotal').classList.toggle('active', state.mode === 'total');
 
-    const checkWrap = document.createElement('div');
-    checkWrap.className = 'offer-check-wrap';
-
-    const checkbox = document.createElement('input');
-    checkbox.type = 'checkbox';
-    checkbox.className = 'offer-check';
-    checkbox.checked = isSelected;
-    checkbox.disabled = !offer.available;
-    checkbox.addEventListener('change', () => {
-      if (manualSelectedIds === null) {
-        manualSelectedIds = new Set(currentSelectedIds);
-      }
-      if (checkbox.checked) {
-        manualSelectedIds.add(offer.id);
-      } else {
-        manualSelectedIds.delete(offer.id);
-      }
-      renderCalculator();
-    });
-    checkWrap.appendChild(checkbox);
-
-    const body = document.createElement('div');
-    body.className = 'offer-body';
-
-    const top = document.createElement('div');
-    top.className = 'offer-top';
-
-    const modalEl = document.createElement('span');
-    modalEl.className = 'offer-modal';
-    modalEl.textContent = formatRupiah(offer.modal, state.unitMultiplier);
-
-    const perDayEl = document.createElement('span');
-    perDayEl.className = 'offer-perday';
-    perDayEl.textContent = `+${formatRupiah(offer.profitPerDay, state.unitMultiplier)}/hr`;
-
-    top.append(modalEl, perDayEl);
-
-    const meta = document.createElement('div');
-    meta.className = 'offer-meta';
-    const m1 = document.createElement('span');
-    m1.textContent = `Profit: ${formatRupiah(offer.profit, state.unitMultiplier)}`;
-    const m2 = document.createElement('span');
-    m2.textContent = `Cair: ${offer.cairShort} (${offer.tenor} hr)`;
-    const m3 = document.createElement('span');
-    m3.textContent = `Yield: ${formatYieldDailyAndAnnual(offer.yieldPerDay)}`;
-    meta.append(m1, m2, m3);
-
-    body.append(top, meta);
-
-    const showShortfall = offer.available && !isSelected && offer.modal > Math.max(0, remaining);
-    if (offer.takenBy || offer.isEstimated || offer.isWeird || showShortfall) {
-      const badges = document.createElement('div');
-      badges.className = 'offer-badges';
-
-      if (offer.isMine) {
-        const b = document.createElement('span');
-        b.className = 'badge badge-mine';
-        b.textContent = `Sudah punya lu (${offer.takenBy})`;
-        badges.appendChild(b);
-      } else if (offer.takenBy) {
-        const b = document.createElement('span');
-        b.className = 'badge badge-taken';
-        b.textContent = `Sudah diambil: ${offer.takenBy}`;
-        badges.appendChild(b);
-      }
-
-      if (offer.isEstimated) {
-        const b = document.createElement('span');
-        b.className = 'badge badge-est';
-        b.textContent = 'Perkiraan';
-        badges.appendChild(b);
-      }
-
-      if (offer.isWeird) {
-        const b = document.createElement('span');
-        b.className = 'badge badge-weird';
-        b.textContent = 'Angka aneh';
-        badges.appendChild(b);
-      }
-
-      if (showShortfall) {
-        const kurang = offer.modal - Math.max(0, remaining);
-        const b = document.createElement('span');
-        b.className = 'badge badge-short';
-        b.textContent = `Kalau tambah ini: kurang ${formatRupiah(kurang, state.unitMultiplier)}`;
-        badges.appendChild(b);
-      }
-
-      body.appendChild(badges);
-    }
-
-    card.append(checkWrap, body);
-    frag.appendChild(card);
-  }
-
-  els.offersList.appendChild(frag);
-}
-
-function getSelectedLineIndices() {
-  const set = new Set();
-  for (const offer of currentOffers) {
-    if (currentSelectedIds.has(offer.id)) {
-      set.add(offer.lineIndex);
-    }
-  }
-  return set;
-}
-
-function renderReplyPreview(rawText, offers, selectedIds, myTag) {
-  const pre = els.replyPreview;
-  pre.innerHTML = '';
-
-  if (!rawText) {
-    const code = document.createElement('code');
-    code.textContent = 'Belum ada chat yang ditempel.';
-    pre.appendChild(code);
-    return;
-  }
-
-  const selectedLines = new Set();
-  for (const offer of offers) {
-    if (selectedIds.has(offer.id)) {
-      selectedLines.add(offer.lineIndex);
-    }
-  }
-
-  const lines = rawText.split('\n');
-  const frag = document.createDocumentFragment();
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const cleanLine = lines[i].replace(/\r$/, '');
-    frag.appendChild(document.createTextNode(cleanLine));
-    if (selectedLines.has(i)) {
-      const mark = document.createElement('mark');
-      mark.textContent = ` ${myTag}`;
-      frag.appendChild(mark);
-    }
-    if (i < lines.length - 1) {
-      frag.appendChild(document.createTextNode('\n'));
-    }
-  }
-  pre.appendChild(frag);
-}
-
-let currentSummaryTopup = 0;
-
-function renderSummaryBar(summary) {
-  currentSummaryTopup = Math.max(0, Number(summary.topup) || 0);
-  els.copyTopupBtn.hidden = currentSummaryTopup <= 0;
-  els.summaryModal.textContent = formatRupiah(
-    summary.totalModal,
-    state.unitMultiplier
-  );
-  els.summaryTransferBandar.textContent = formatRupiah(
-    summary.topup,
-    state.unitMultiplier
-  );
-  els.summaryProfitDay.textContent = formatRupiah(
-    summary.totalProfitPerDay,
-    state.unitMultiplier
-  );
-  els.summaryProfitTotal.textContent = formatRupiah(
-    summary.totalProfit,
-    state.unitMultiplier
-  );
-  els.summarySisa.textContent = formatRupiah(
-    summary.sisaUang,
-    state.unitMultiplier
-  );
-
-  els.summaryTopup.classList.remove('is-zero', 'is-danger');
-  if (summary.exceedsCapacity) {
-    els.summaryTopup.classList.add('is-danger');
-    els.summaryTopup.textContent = formatRupiah(
-      summary.topup,
-      state.unitMultiplier
-    );
-  } else if (summary.topup === 0) {
-    els.summaryTopup.classList.add('is-zero');
-    els.summaryTopup.textContent = 'Tidak perlu topup';
-  } else {
-    els.summaryTopup.textContent = formatRupiah(
-      summary.topup,
-      state.unitMultiplier
-    );
-  }
-}
-
-function handleCalcInputChange() {
-  manualSelectedIds = null;
-  saveState(state);
-  syncInputsFromState();
-  renderCalculator();
-}
-
-// ==================== PORTO ====================
-
-function resetPortoForm() {
-  editingPortoId = null;
-  els.portoInvestDate.value = state.today || getDeviceTodayISO();
-  els.portoCairDate.value = state.today || getDeviceTodayISO();
-  els.portoModal.value = '';
-  els.portoProfit.value = '';
-  els.portoNote.value = '';
-  els.portoIsCair.checked = false;
-  els.portoSubmitBtn.textContent = 'Simpan ke Porto';
-  els.portoCancelEditBtn.hidden = true;
-  updatePortoLivePreview();
-}
-
-function updatePortoLivePreview() {
-  const modal = Math.max(0, Number(els.portoModal.value) || 0);
-  const profit = Math.max(0, Number(els.portoProfit.value) || 0);
-  els.portoModalFmt.textContent = formatRupiah(modal, state.unitMultiplier);
-  els.portoProfitFmt.textContent = formatRupiah(profit, state.unitMultiplier);
-
-  const enriched = enrichPortoEntry({
-    investDate: els.portoInvestDate.value || getDeviceTodayISO(),
-    cairDate: els.portoCairDate.value || els.portoInvestDate.value || getDeviceTodayISO(),
-    modal,
-    profit,
+  const hold = getWithdrawalStatus();
+  const selectedOffers = offers.filter((o) => selectedIds.has(o.id));
+  const summary = computeSummary(selectedOffers, {
+    uangGue: Number(state.uangGue) || 0,
+    saldoBandar: Number(state.saldoBandar) || 0,
+    holdAmount: hold ? hold.holdAmount : 0,
+    holdDeadline: hold ? hold.deadlineDate : null,
   });
 
-  els.portoLivePreview.innerHTML = `Tenor: <b>${enriched.tenor} hr</b> • Profit/hr: <b>${formatRupiah(
-    enriched.profitPerDay,
-    state.unitMultiplier
-  )}</b> • Yield: <b>${formatPercent(enriched.yieldPerDay)}/hr</b> (~<b>${formatPercent(
-    enriched.yieldPerDay * 365
-  )}/thn</b>, ${formatPercent(enriched.yieldTotal)} total)`;
+  // Status banner
+  const statusEl = $('statusBanner');
+  if (summary.exceedsCapacity) {
+    statusEl.hidden = false;
+    statusEl.className = 'status-banner is-danger';
+    statusEl.textContent = `Modal terpilih (${formatRupiah(summary.totalModal)}) melebihi total modal tersedia (${formatRupiah(summary.capacity)}).`;
+  } else if (summary.violatesHold) {
+    statusEl.hidden = false;
+    statusEl.className = 'status-banner is-warn';
+    statusEl.textContent = `Perhatian: pilihan dapur yang cair lewat ${formatShortDM(hold.deadlineDate)} melebihi batas rem sebesar ${formatRupiah(summary.holdBreachAmount)}.`;
+  } else if (state.minAprEnabled) {
+    statusEl.hidden = false;
+    statusEl.className = 'status-banner';
+    statusEl.textContent = `Filter Auto-pilih aktif: lewati dapur di bawah ${state.minAprValue}%/thn.`;
+  } else {
+    statusEl.hidden = true;
+  }
+
+  // Counts & budget pill
+  const availCount = offers.filter((o) => o.available).length;
+  $('offersCount').textContent = `${selectedOffers.length}/${availCount}`;
+  const sisaBudget = summary.capacity - summary.totalModal;
+  const budgetPill = $('offersBudgetBadge');
+  budgetPill.textContent = `Sisa: ${formatCompactRp(sisaBudget)}`;
+  budgetPill.classList.toggle('is-over', sisaBudget < 0);
+
+  // Render sorted offer cards
+  const sorted = sortOffers(offers);
+  const listEl = $('offersList');
+  listEl.innerHTML = sorted
+    .map((o) => {
+      const isSelected = selectedIds.has(o.id);
+      const { tier } = getAprTier(o.apr);
+      const pastDeadline = hold && hold.holdAmount > 0 && o.effectiveCairDate > hold.deadlineDate;
+      const belowMinApr = state.minAprEnabled && o.apr < state.minAprValue;
+
+      const tags = [];
+      if (o.isMine) tags.push(`<span class="tag tag-green">Sudah atas nama ${escapeHtml(o.takenBy)}</span>`);
+      else if (o.takenBy) tags.push(`<span class="tag">Diambil ${escapeHtml(o.takenBy)}</span>`);
+      if (o.isWeird) tags.push(`<span class="tag tag-warn">Angka aneh</span>`);
+      if (o.isEstimated) tags.push(`<span class="tag">Est. cair</span>`);
+      if (o.isWeekendCair) tags.push(`<span class="tag tag-warn">Cair Sab/Min → ${formatShortDM(o.effectiveCairDate)}</span>`);
+      if (pastDeadline && o.available) tags.push(`<span class="tag tag-danger">Lewat tgl tarik</span>`);
+      if (belowMinApr && o.available) tags.push(`<span class="tag">&lt; Min APR</span>`);
+
+      return `
+        <div
+          class="offer-card tier-${tier} ${isSelected ? 'is-selected' : ''} ${!o.available ? 'is-taken' : ''} ${o.isWeird ? 'is-weird' : ''}"
+          data-offer-id="${escapeHtml(o.id)}"
+          role="checkbox"
+          aria-checked="${isSelected}"
+          tabindex="${o.available ? '0' : '-1'}"
+        >
+          <span class="offer-check" aria-hidden="true">${isSelected ? '✓' : ''}</span>
+          <div class="offer-main">
+            <div class="offer-top">
+              <span class="offer-modal wm-num">${escapeHtml(formatRupiah(o.modal))}</span>
+              <span class="offer-profit wm-num">+${escapeHtml(formatCompactRp(o.profit))}</span>
+            </div>
+            <div class="offer-meta wm-num">
+              <span>Cair ${escapeHtml(o.cairShort)} · ${o.tenor} hr</span>
+              ${tags.join('')}
+            </div>
+          </div>
+          <div class="offer-right">
+            <span class="apr-badge tier-${tier} wm-num">${escapeHtml(formatPct(o.apr))}/thn</span>
+            <span class="offer-right-sub wm-num">${escapeHtml(formatCompactRp(o.profitPerDay))}/hr</span>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  // Reply preview
+  const selectedLineIndices = new Set(selectedOffers.map((o) => o.lineIndex));
+  const replyText = buildReplyText(state.groupText, selectedLineIndices, state.myTag || 'vivi');
+  $('replyPreview').textContent = replyText || 'Belum ada dapur terpilih.';
+
+  // Sticky summary
+  const topupEl = $('summaryTopup');
+  const copyTopupBtn = $('copyTopupBtn');
+  if (summary.topup > 0) {
+    topupEl.textContent = formatRupiah(summary.topup);
+    topupEl.classList.remove('is-zero');
+    copyTopupBtn.hidden = false;
+  } else {
+    topupEl.textContent = 'Tidak perlu topup';
+    topupEl.classList.add('is-zero');
+    copyTopupBtn.hidden = true;
+  }
+
+  $('summaryModal').textContent = formatCompactRp(summary.totalModal);
+  $('summaryAvgApr').textContent = summary.avgApr > 0 ? `${formatPct(summary.avgApr)}/thn` : '—';
+  $('summaryProfitTotal').textContent = formatCompactRp(summary.totalProfit);
+  const sisaEl = $('summarySisa');
+  sisaEl.textContent = formatCompactRp(summary.sisaUang);
+  sisaEl.classList.toggle('is-danger', summary.sisaUang < 0);
 }
 
-function updatePortoNavBadge() {
-  const pendingCount = portoEntries.filter((e) => !e.isCair).length;
-  els.portoNavBadge.textContent = String(pendingCount);
-  els.portoNavBadge.hidden = pendingCount === 0;
+// ==================== Portofolio Rendering ====================
+function renderPortoBadge() {
+  const summary = computePortoSummary(state.porto, getEffectiveToday());
+  const badge = $('portoNavBadge');
+  const count = summary.activeCount;
+  badge.textContent = String(count);
+  badge.hidden = count === 0;
 }
 
-function renderPorto() {
-  updatePortoNavBadge();
-  const summary = computePortoSummary(portoEntries);
+function renderNeedsAttention(summary, ledger) {
+  const block = $('needsAttentionBlock');
+  const listEl = $('attentionList');
+  const items = [];
 
-  els.portoActiveCount.textContent = String(summary.activeCount);
-  els.portoActiveModal.textContent = formatRupiah(summary.activeModal, state.unitMultiplier);
-  els.portoActiveProfit.textContent = formatRupiah(summary.activeProfit, state.unitMultiplier);
-  els.portoActiveCair.textContent = formatRupiah(summary.activeTotalCair, state.unitMultiplier);
+  // 1. Overdue / due today deals
+  for (const e of summary.dueOrOverdue) {
+    items.push(`
+      <div class="attention-item">
+        <div class="attention-item-text">
+          <div class="attention-item-title wm-num">Jatuh tempo ${escapeHtml(formatShortDM(e.cairDate))} · ${escapeHtml(formatRupiah(e.totalCair))}</div>
+          <div class="attention-item-sub wm-num">Modal ${escapeHtml(formatCompactRp(e.modal))} + profit ${escapeHtml(formatCompactRp(e.profit))}${e.note ? ` · ${escapeHtml(e.note)}` : ''}</div>
+        </div>
+        <button class="btn btn-xs btn-green-soft" type="button" data-confirm-cair="${escapeHtml(e.id)}">Konfirmasi Cair</button>
+      </div>
+    `);
+  }
 
-  els.portoCairCount.textContent = String(summary.cairCount);
-  els.portoCairModal.textContent = formatRupiah(summary.cairModal, state.unitMultiplier);
-  els.portoCairProfit.textContent = formatRupiah(summary.cairProfit, state.unitMultiplier);
-  els.portoCairTotal.textContent = formatRupiah(summary.cairTotal, state.unitMultiplier);
+  // 2. Unpaid realized profit ready to transfer
+  if (ledger.profitUnpaid > 0) {
+    items.push(`
+      <div class="attention-item">
+        <div class="attention-item-text">
+          <div class="attention-item-title wm-num">Profit cair belum di-TF: ${escapeHtml(formatRupiah(ledger.profitUnpaid))}</div>
+          <div class="attention-item-sub">Tandai sudah TF ke investor atau pindahkan ke modal (compounding).</div>
+        </div>
+        <button class="btn btn-xs btn-primary" type="button" id="quickTfProfitBtn">Catat TF</button>
+      </div>
+    `);
+  }
 
-  els.portoTotalCount.textContent = String(summary.totalCount);
-  els.portoTotalModal.textContent = formatRupiah(summary.totalModal, state.unitMultiplier);
-  els.portoTotalProfit.textContent = formatRupiah(summary.totalProfit, state.unitMultiplier);
-  els.portoAvgYield.textContent = formatYieldDailyAndAnnual(summary.avgYieldPerDay);
+  // 3. Active withdrawal plan
+  const hold = getWithdrawalStatus();
+  if (hold) {
+    const statusTxt =
+      hold.shortfall > 0
+        ? `Kurang ${formatRupiah(hold.shortfall)} · deadline ${formatShortDM(hold.deadlineDate)}`
+        : hold.holdAmount > 0
+          ? `Tahan ${formatRupiah(hold.holdAmount)} · deadline ${formatShortDM(hold.deadlineDate)}`
+          : `Aman dari dapur cair (${formatRupiah(hold.incomingBeforeDeadline)})`;
+    items.push(`
+      <div class="attention-item">
+        <div class="attention-item-text">
+          <div class="attention-item-title wm-num">Rencana Tarik ${escapeHtml(formatShortDM(hold.targetDate))}: ${escapeHtml(formatRupiah(hold.amount))}</div>
+          <div class="attention-item-sub wm-num">${escapeHtml(statusTxt)}</div>
+        </div>
+        <button class="btn btn-xs" type="button" id="quickEditHoldBtn">Atur</button>
+      </div>
+    `);
+  }
 
-  const enrichedList = portoEntries
+  if (items.length === 0) {
+    block.hidden = true;
+    return;
+  }
+
+  block.hidden = false;
+  $('attentionCountBadge').textContent = String(items.length);
+  listEl.innerHTML = items.join('');
+
+  listEl.querySelectorAll('[data-confirm-cair]').forEach((btn) => {
+    btn.addEventListener('click', () => togglePortoCair(btn.dataset.confirmCair));
+  });
+  const tfBtn = $('quickTfProfitBtn');
+  if (tfBtn) {
+    tfBtn.addEventListener('click', () =>
+      openMutationSheet('transfer_profit', ledger.profitUnpaid)
+    );
+  }
+  const holdBtn = $('quickEditHoldBtn');
+  if (holdBtn) {
+    holdBtn.addEventListener('click', () => openWithdrawSheet());
+  }
+}
+
+function renderTrendChart() {
+  const wrap = $('trendChartWrap');
+  const summaryLine = $('trendSummaryLine');
+  const gran = state.trendGranularity || 'week';
+
+  $('trendWeekBtn').classList.toggle('active', gran === 'week');
+  $('trendDayBtn').classList.toggle('active', gran === 'day');
+
+  const trend = computeMarketTrend(state.marketHistory, gran);
+  if (trend.series.length < 2) {
+    summaryLine.textContent =
+      trend.totalRecords > 0
+        ? `${trend.totalRecords} slot terekam · butuh minimal 2 ${gran === 'week' ? 'minggu' : 'hari'} untuk grafik trend.`
+        : 'Belum ada data pasar. Tempel chat grup di Calculator atau import WA (.txt) di Setting.';
+    wrap.innerHTML = `<div class="trend-empty">Tempel chat harian atau import history WhatsApp (.txt) di <b>Setting</b> untuk melihat grafik trend APR pasar.</div>`;
+    return;
+  }
+
+  // Keep last 12 buckets for readability
+  const pts = trend.series.slice(-12);
+  const latest = pts[pts.length - 1];
+  const prev = pts[pts.length - 2];
+  const delta = Math.round((latest.avgApr - prev.avgApr) * 10) / 10;
+  const arrow = delta > 0.5 ? '↑' : delta < -0.5 ? '↓' : '→';
+  const sign = delta > 0 ? '+' : '';
+  const unitName = gran === 'week' ? 'minggu lalu' : 'hari lalu';
+
+  summaryLine.innerHTML = `Terbaru <b>${escapeHtml(formatPct(latest.avgApr))}/thn</b> (${arrow} ${sign}${escapeHtml(formatPct(delta))} vs ${unitName} · ${trend.totalRecords} slot)`;
+
+  const W = 520;
+  const H = 165;
+  const padL = 44;
+  const padR = 18;
+  const padT = 18;
+  const padB = 28;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const vals = pts.map((p) => p.avgApr);
+  const minVal = Math.max(60, Math.floor((Math.min(...vals) - 10) / 10) * 10);
+  const maxVal = Math.ceil((Math.max(...vals) + 10) / 10) * 10;
+  const span = Math.max(20, maxVal - minVal);
+
+  const xAt = (i) => padL + (i / (pts.length - 1)) * plotW;
+  const yAt = (v) => padT + plotH - ((v - minVal) / span) * plotH;
+
+  // Hairline grid (3 levels)
+  const ticks = [minVal, Math.round((minVal + maxVal) / 2), maxVal];
+  const gridSvg = ticks
+    .map((t) => {
+      const y = yAt(t).toFixed(1);
+      return `
+        <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--wm-border)" stroke-width="1" />
+        <text x="${padL - 6}" y="${Number(y) + 3.5}" text-anchor="end" fill="var(--wm-muted)" font-size="10" font-family="Roboto Mono, monospace">${t}%</text>
+      `;
+    })
+    .join('');
+
+  // Benchmark 105% dashed line if within range
+  let benchSvg = '';
+  if (105 > minVal && 105 < maxVal) {
+    const by = yAt(105).toFixed(1);
+    benchSvg = `<line x1="${padL}" y1="${by}" x2="${W - padR}" y2="${by}" stroke="var(--wm-warning)" stroke-width="1" stroke-dasharray="3 3" opacity="0.6" />`;
+  }
+
+  // Linear polyline (Vault doctrine: linear lines, never monotone)
+  const polyPoints = pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(p.avgApr).toFixed(1)}`).join(' ');
+
+  // Dots + x-axis labels
+  const labelStep = pts.length > 7 ? 2 : 1;
+  const dotsSvg = pts
+    .map((p, i) => {
+      const x = xAt(i).toFixed(1);
+      const y = yAt(p.avgApr).toFixed(1);
+      const isLast = i === pts.length - 1;
+      const showLabel = i % labelStep === 0 || isLast;
+      return `
+        <circle cx="${x}" cy="${y}" r="${isLast ? 4.5 : 2.8}" fill="${isLast ? 'var(--wm-accent)' : 'var(--wm-text-secondary)'}" />
+        ${
+          isLast
+            ? `<text x="${x}" y="${Number(y) - 8}" text-anchor="end" fill="var(--wm-text)" font-size="10.5" font-weight="600" font-family="Roboto Mono, monospace">${p.avgApr.toFixed(1)}%</text>`
+            : ''
+        }
+        ${
+          showLabel
+            ? `<text x="${x}" y="${H - 8}" text-anchor="middle" fill="var(--wm-muted)" font-size="9.5" font-family="Roboto Mono, monospace">${escapeHtml(p.label)}</text>`
+            : ''
+        }
+      `;
+    })
+    .join('');
+
+  wrap.innerHTML = `
+    <svg class="trend-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Grafik trend rata-rata APR pasar">
+      ${gridSvg}
+      ${benchSvg}
+      <polyline fill="none" stroke="var(--wm-text-secondary)" stroke-width="1.8" points="${polyPoints}" />
+      ${dotsSvg}
+    </svg>
+  `;
+}
+
+function renderPortoPage() {
+  const today = getEffectiveToday();
+  const summary = computePortoSummary(state.porto, today);
+  const ledger = computeInvestorLedger(state.porto, state.mutations);
+
+  renderPortoBadge();
+  renderNeedsAttention(summary, ledger);
+
+  // Card 1: Headline FigureStrip
+  $('portoAvgApr').textContent = summary.totalCount > 0 ? `${formatPct(summary.avgApr)}/thn` : '—';
+  $('portoAvgAprSub').textContent =
+    summary.totalCount > 0
+      ? `Aktif ${summary.activeCount > 0 ? formatPct(summary.activeAvgApr) : '—'} · All-time ${formatPct(summary.avgApr)} (${summary.totalCount} dapur)`
+      : 'Belum ada data investasi';
+  $('portoTotalProfit').textContent = formatRupiah(summary.totalProfit);
+  $('portoAvgTenor').textContent =
+    summary.totalCount > 0 ? `Tenor rata-rata ${summary.avgTenor.toFixed(1).replace('.', ',')} hr` : 'Tenor rata-rata —';
+
+  $('ledgerNetModal').textContent = formatRupiah(ledger.netModalInvestor);
+  $('ledgerModalSub').textContent =
+    ledger.netModalInvestor > 0
+      ? `Est. kas bebas: ${formatCompactRp(ledger.estimatedCashOnHand)}`
+      : 'Catat top-up modal di Mutasi';
+
+  const unpaidEl = $('ledgerProfitUnpaid');
+  unpaidEl.textContent = formatRupiah(Math.max(0, ledger.profitUnpaid));
+  unpaidEl.classList.toggle('is-warn', ledger.profitUnpaid > 0);
+  $('ledgerProfitPaidSub').textContent = `Sudah di-TF: ${formatCompactRp(ledger.profitTransferred)}`;
+
+  // Card 2: Posisi Dana
+  $('portoActiveCount').textContent = String(summary.activeCount);
+  $('portoActiveModal').textContent = formatRupiah(summary.activeModal);
+  $('portoActiveProfit').textContent = formatCompactRp(summary.activeProfit);
+  $('portoNearestCair').textContent = summary.nearestCair
+    ? `Cair terdekat: ${formatShortDM(summary.nearestCair.date)} (${formatCompactRp(summary.nearestCair.totalCair)})`
+    : 'Cair terdekat: —';
+
+  $('portoCairCount').textContent = String(summary.cairCount);
+  $('portoCairModal').textContent = formatRupiah(summary.cairModal);
+  $('portoCairProfit').textContent = formatCompactRp(summary.cairProfit);
+  $('portoCairTotal').textContent = formatCompactRp(summary.cairTotal);
+
+  // Card 3: Trend Chart
+  renderTrendChart();
+
+  // Subtab switch (Deals vs Mutations)
+  const isDeals = state.portoSubtab !== 'mutations';
+  $('portoTabDeals').classList.toggle('active', isDeals);
+  $('portoTabMutations').classList.toggle('active', !isDeals);
+  $('portoDealFilters').hidden = !isDeals;
+  $('portoList').hidden = !isDeals;
+  $('mutationsList').hidden = isDeals;
+
+  if (isDeals) {
+    renderPortoDealsList();
+  } else {
+    renderMutationsList();
+  }
+}
+
+function renderPortoDealsList() {
+  const listEl = $('portoList');
+  const filter = state.portoFilter || 'all';
+
+  document.querySelectorAll('#portoDealFilters .filter-pill').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.filter === filter);
+  });
+
+  const enriched = state.porto
     .map(enrichPortoEntry)
-    .filter((item) => {
-      if (portoFilter === 'pending') return !item.isCair;
-      if (portoFilter === 'cair') return item.isCair;
+    .filter((e) => {
+      if (filter === 'pending') return !e.isCair;
+      if (filter === 'cair') return e.isCair;
       return true;
     })
     .sort((a, b) => {
-      // Pending first, then nearest cairDate; cair items newest cairDate first
       if (a.isCair !== b.isCair) return a.isCair ? 1 : -1;
-      if (!a.isCair) return a.cairDate.localeCompare(b.cairDate);
-      return b.cairDate.localeCompare(a.cairDate);
+      return a.isCair
+        ? b.cairDate.localeCompare(a.cairDate)
+        : a.cairDate.localeCompare(b.cairDate);
     });
 
-  els.portoList.innerHTML = '';
-  if (enrichedList.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'empty-state';
-    empty.textContent = portoEntries.length === 0
-      ? 'Belum ada catatan investasi. Isi form di atas atau klik "+ Catat ke Porto" di Calculator.'
-      : 'Tidak ada data untuk filter ini.';
-    els.portoList.appendChild(empty);
+  if (enriched.length === 0) {
+    listEl.innerHTML = `<div class="empty-state">Belum ada catatan dapur${filter !== 'all' ? ' untuk filter ini' : ''}. Tambah dari Calculator atau klik "+ Dapur Manual".</div>`;
     return;
   }
 
-  const frag = document.createDocumentFragment();
-  for (const item of enrichedList) {
-    const card = document.createElement('div');
-    card.className = `porto-item ${item.isCair ? 'is-cair' : ''}`;
+  const today = getEffectiveToday();
+  listEl.innerHTML = enriched
+    .map((e) => {
+      const { tier } = getAprTier(e.apr);
+      const isDue = !e.isCair && e.cairDate <= today;
+      return `
+        <article class="porto-item tier-${tier} ${e.isCair ? 'is-cair' : ''}">
+          <div class="porto-item-top">
+            <div>
+              <div class="offer-top">
+                <span class="offer-modal wm-num">${escapeHtml(formatRupiah(e.modal))}</span>
+                <span class="offer-profit wm-num">+${escapeHtml(formatCompactRp(e.profit))}</span>
+              </div>
+              <div class="offer-meta wm-num">
+                <span>${escapeHtml(formatShortDM(e.investDate))} → ${escapeHtml(formatShortDM(e.cairDate))} (${e.tenor} hr)</span>
+                ${e.isCair ? '<span class="tag tag-green">Cair</span>' : isDue ? '<span class="tag tag-warn">Jatuh tempo</span>' : '<span class="tag">Aktif</span>'}
+                ${e.isWeekendCair && !e.isCair ? `<span class="tag tag-warn">Sab/Min</span>` : ''}
+                ${e.note ? `<span class="tag">${escapeHtml(e.note)}</span>` : ''}
+              </div>
+            </div>
+            <div class="offer-right">
+              <span class="apr-badge tier-${tier} wm-num">${escapeHtml(formatPct(e.apr))}/thn</span>
+              <span class="offer-right-sub wm-num">Total ${escapeHtml(formatCompactRp(e.totalCair))}</span>
+            </div>
+          </div>
+          <div class="porto-item-actions">
+            <button class="btn btn-xs ${e.isCair ? '' : 'btn-green-soft'}" type="button" data-toggle-cair="${escapeHtml(e.id)}">
+              ${e.isCair ? 'Tandai Belum Cair' : 'Konfirmasi Cair'}
+            </button>
+            <button class="btn btn-xs" type="button" data-edit-porto="${escapeHtml(e.id)}">Edit</button>
+            <button class="btn btn-xs btn-danger-outline" type="button" data-del-porto="${escapeHtml(e.id)}">Hapus</button>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
 
-    const top = document.createElement('div');
-    top.className = 'offer-top';
-
-    const modalEl = document.createElement('span');
-    modalEl.className = 'offer-modal';
-    modalEl.textContent = formatRupiah(item.modal, state.unitMultiplier);
-
-    const perDayEl = document.createElement('span');
-    perDayEl.className = 'offer-perday';
-    perDayEl.textContent = formatYieldDailyAndAnnual(item.yieldPerDay);
-
-    top.append(modalEl, perDayEl);
-
-    const meta = document.createElement('div');
-    meta.className = 'offer-meta';
-    const invShort = formatShortDate(normalizeDate(item.investDate));
-    const cairShort = formatShortDate(normalizeDate(item.cairDate));
-    meta.innerHTML = `
-      <span>Untung: <b>${formatRupiah(item.profit, state.unitMultiplier)}</b> (${formatPercent(item.yieldTotal)})</span>
-      <span>${invShort} → ${cairShort} (${item.tenor} hr)</span>
-      <span>+${formatRupiah(item.profitPerDay, state.unitMultiplier)}/hr</span>
-    `;
-
-    const badges = document.createElement('div');
-    badges.className = 'offer-badges';
-    const statusBadge = document.createElement('span');
-    statusBadge.className = `badge ${item.isCair ? 'badge-cair' : 'badge-pending'}`;
-    statusBadge.textContent = item.isCair ? 'Sudah cair' : 'Masih nunggu';
-    badges.appendChild(statusBadge);
-
-    if (item.note) {
-      const noteBadge = document.createElement('span');
-      noteBadge.className = 'badge badge-taken';
-      noteBadge.textContent = item.note;
-      badges.appendChild(noteBadge);
-    }
-
-    const actions = document.createElement('div');
-    actions.className = 'porto-item-actions';
-
-    const toggleBtn = document.createElement('button');
-    toggleBtn.type = 'button';
-    toggleBtn.className = 'btn btn-outline';
-    toggleBtn.textContent = item.isCair ? 'Tandai Belum Cair' : 'Tandai Sudah Cair';
-    toggleBtn.addEventListener('click', () => {
-      portoEntries = portoEntries.map((e) =>
-        e.id === item.id ? { ...e, isCair: !e.isCair } : e
-      );
-      savePorto(portoEntries);
-      renderPorto();
-    });
-
-    const editBtn = document.createElement('button');
-    editBtn.type = 'button';
-    editBtn.className = 'btn btn-ghost';
-    editBtn.textContent = 'Edit';
-    editBtn.addEventListener('click', () => {
-      editingPortoId = item.id;
-      els.portoInvestDate.value = item.investDate;
-      els.portoCairDate.value = item.cairDate;
-      els.portoModal.value = String(item.modal);
-      els.portoProfit.value = String(item.profit);
-      els.portoNote.value = item.note || '';
-      els.portoIsCair.checked = item.isCair;
-      els.portoSubmitBtn.textContent = 'Update Catatan';
-      els.portoCancelEditBtn.hidden = false;
-      updatePortoLivePreview();
-      els.portoForm.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    });
-
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'btn btn-danger-outline';
-    delBtn.textContent = 'Hapus';
-    delBtn.addEventListener('click', () => {
-      portoEntries = portoEntries.filter((e) => e.id !== item.id);
-      savePorto(portoEntries);
-      if (editingPortoId === item.id) resetPortoForm();
-      renderPorto();
-      showToast('Catatan dihapus');
-    });
-
-    actions.append(toggleBtn, editBtn, delBtn);
-    card.append(top, meta, badges, actions);
-    frag.appendChild(card);
-  }
-
-  els.portoList.appendChild(frag);
+  listEl.querySelectorAll('[data-toggle-cair]').forEach((b) =>
+    b.addEventListener('click', () => togglePortoCair(b.dataset.toggleCair))
+  );
+  listEl.querySelectorAll('[data-edit-porto]').forEach((b) =>
+    b.addEventListener('click', () => startEditPorto(b.dataset.editPorto))
+  );
+  listEl.querySelectorAll('[data-del-porto]').forEach((b) =>
+    b.addEventListener('click', () => deletePortoEntry(b.dataset.delPorto))
+  );
 }
 
-// ==================== EVENT LISTENERS ====================
+function renderMutationsList() {
+  const listEl = $('mutationsList');
+  const sorted = state.mutations
+    .slice()
+    .sort((a, b) => b.date.localeCompare(a.date));
 
-for (const tab of els.navTabs) {
-  tab.addEventListener('click', () => {
-    switchPage(tab.dataset.page);
+  if (sorted.length === 0) {
+    listEl.innerHTML = `<div class="empty-state">Belum ada catatan mutasi investor. Klik "Catat Mutasi / TF" untuk mencatat top-up modal, tarik modal, atau TF profit.</div>`;
+    return;
+  }
+
+  listEl.innerHTML = sorted
+    .map((m) => {
+      const isPositive = m.type === 'topup' || m.type === 'compound_profit';
+      return `
+        <article class="porto-item">
+          <div class="porto-item-top">
+            <div>
+              <div class="offer-top">
+                <span class="offer-modal wm-num ${isPositive ? 'is-green' : ''}">${isPositive ? '+' : '-'}${escapeHtml(formatRupiah(m.amount))}</span>
+              </div>
+              <div class="offer-meta wm-num">
+                <span>${escapeHtml(formatShortDM(m.date))}</span>
+                <span class="tag">${escapeHtml(MUTATION_LABELS[m.type] || m.type)}</span>
+                ${m.note ? `<span class="tag">${escapeHtml(m.note)}</span>` : ''}
+              </div>
+            </div>
+            <button class="btn btn-xs btn-danger-outline" type="button" data-del-mut="${escapeHtml(m.id)}">Hapus</button>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+
+  listEl.querySelectorAll('[data-del-mut]').forEach((b) =>
+    b.addEventListener('click', () => deleteMutation(b.dataset.delMut))
+  );
+}
+
+// ==================== Porto & Mutation Actions ====================
+function togglePortoCair(id) {
+  const idx = state.porto.findIndex((e) => e.id === id);
+  if (idx === -1) return;
+  const prev = { ...state.porto[idx] };
+  state.porto[idx].isCair = !prev.isCair;
+  saveState();
+  renderPortoPage();
+  showToast(state.porto[idx].isCair ? 'Dapur ditandai sudah cair' : 'Status cair dibatalkan', () => {
+    const i = state.porto.findIndex((e) => e.id === id);
+    if (i !== -1) state.porto[i] = prev;
+    saveState();
+    renderPortoPage();
   });
 }
 
-els.goSettingChip.addEventListener('click', () => {
-  switchPage('setting');
-});
+function deletePortoEntry(id) {
+  const idx = state.porto.findIndex((e) => e.id === id);
+  if (idx === -1) return;
+  const removed = state.porto[idx];
+  state.porto.splice(idx, 1);
+  saveState();
+  renderPortoPage();
+  showToast('Catatan dapur dihapus', () => {
+    state.porto.splice(idx, 0, removed);
+    saveState();
+    renderPortoPage();
+  });
+}
 
-els.groupInput.addEventListener('input', () => {
-  state.rawText = els.groupInput.value;
-  handleCalcInputChange();
-});
+function deleteMutation(id) {
+  const idx = state.mutations.findIndex((m) => m.id === id);
+  if (idx === -1) return;
+  const removed = state.mutations[idx];
+  state.mutations.splice(idx, 1);
+  saveState();
+  renderPortoPage();
+  showToast('Mutasi investor dihapus', () => {
+    state.mutations.splice(idx, 0, removed);
+    saveState();
+    renderPortoPage();
+  });
+}
 
-els.uangGue.addEventListener('input', () => {
-  state.uangGue = els.uangGue.value;
-  handleCalcInputChange();
-});
+function startEditPorto(id) {
+  const raw = state.porto.find((e) => e.id === id);
+  if (!raw) return;
+  editingPortoId = id;
+  $('manualPortoSection').hidden = false;
+  $('porto-form-heading').textContent = 'Edit Dapur';
+  $('portoSubmitBtn').textContent = 'Simpan Perubahan';
+  $('portoInvestDate').value = raw.investDate;
+  $('portoCairDate').value = raw.cairDate;
+  $('portoModal').value = raw.modal;
+  $('portoProfit').value = raw.profit;
+  $('portoNote').value = raw.note || '';
+  $('portoIsCair').checked = Boolean(raw.isCair);
+  updateManualPortoPreview();
+  $('manualPortoSection').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
 
-els.saldoBandar.addEventListener('input', () => {
-  state.saldoBandar = els.saldoBandar.value;
-  handleCalcInputChange();
-});
+function resetManualPortoForm() {
+  editingPortoId = null;
+  $('porto-form-heading').textContent = 'Catat Dapur Manual';
+  $('portoSubmitBtn').textContent = 'Simpan ke Portofolio';
+  const today = getEffectiveToday();
+  $('portoInvestDate').value = today;
+  $('portoCairDate').value = today;
+  $('portoModal').value = '';
+  $('portoProfit').value = '';
+  $('portoNote').value = '';
+  $('portoIsCair').checked = false;
+  updateManualPortoPreview();
+}
 
-els.myTag.addEventListener('input', () => {
-  state.myTag = els.myTag.value;
-  handleCalcInputChange();
-});
+function updateManualPortoPreview() {
+  const modal = Number($('portoModal').value) || 0;
+  const profit = Number($('portoProfit').value) || 0;
+  $('portoModalFmt').textContent = formatRupiah(modal);
+  $('portoProfitFmt').textContent = formatRupiah(profit);
 
-els.todayDate.addEventListener('change', () => {
-  state.today = els.todayDate.value || getDeviceTodayISO();
-  handleCalcInputChange();
-});
+  const e = enrichPortoEntry({
+    investDate: $('portoInvestDate').value || getEffectiveToday(),
+    cairDate: $('portoCairDate').value || getEffectiveToday(),
+    modal,
+    profit,
+  });
+  const wk = e.isWeekendCair ? ' · ⚠ Sab/Min' : '';
+  $('portoLivePreview').innerHTML = `Tenor: <b>${e.tenor} hr</b> · APR: <b>${escapeHtml(formatPct(e.apr))}/thn</b> · Profit/hr: <b>${escapeHtml(formatCompactRp(e.profitPerDay))}</b>${wk}`;
+}
 
-els.resetTodayBtn.addEventListener('click', () => {
-  state.today = getDeviceTodayISO();
-  handleCalcInputChange();
-  showToast('Tanggal direset ke hari ini');
-});
+function saveSelectedOffersToPorto() {
+  const chosen = parsedResult.offers.filter((o) => selectedIds.has(o.id));
+  if (chosen.length === 0) {
+    showToast('Pilih minimal 1 dapur dulu');
+    return;
+  }
+  const today = getEffectiveToday();
+  const added = chosen.map((o) =>
+    enrichPortoEntry({
+      investDate: today,
+      cairDate: o.cairDate,
+      modal: o.modal,
+      profit: o.profit,
+      isCair: false,
+      note: '',
+    })
+  );
+  state.porto.push(...added);
+  saveState();
+  renderPortoBadge();
+  const addedIds = new Set(added.map((a) => a.id));
+  showToast(`${added.length} dapur ditambahkan ke Portofolio`, () => {
+    state.porto = state.porto.filter((e) => !addedIds.has(e.id));
+    saveState();
+    renderPortoBadge();
+    if (state.activePage === 'porto') renderPortoPage();
+  });
+}
 
-els.unitSelect.addEventListener('change', () => {
-  state.unitMultiplier = Number(els.unitSelect.value) === 1 ? 1 : 1000;
-  saveState(state);
-  syncInputsFromState();
-  renderCalculator();
-  renderPorto();
-  updatePortoLivePreview();
-});
+// ==================== Sheets: Report, Withdrawal Plan, Mutation ====================
+function openSheet(id) {
+  $(id).hidden = false;
+}
 
-els.modePerDay.addEventListener('click', () => {
-  state.mode = 'perDay';
-  els.modePerDay.classList.add('active');
-  els.modeTotal.classList.remove('active');
-  handleCalcInputChange();
-});
+function closeSheet(id) {
+  $(id).hidden = true;
+}
 
-els.modeTotal.addEventListener('click', () => {
-  state.mode = 'total';
-  els.modeTotal.classList.add('active');
-  els.modePerDay.classList.remove('active');
-  handleCalcInputChange();
-});
+function renderReportPreview() {
+  const text = buildInvestorReport({
+    entries: state.porto,
+    mutations: state.mutations,
+    period: state.reportPeriod,
+    customStart: state.reportCustomStart,
+    customEnd: state.reportCustomEnd,
+    unit: state.unit,
+    today: getEffectiveToday(),
+  });
+  $('reportPreview').textContent = text;
+}
 
-els.recalcBtn.addEventListener('click', () => {
-  manualSelectedIds = null;
-  renderCalculator();
-  showToast('Dihitung ulang optimal');
-});
+function openReportSheet() {
+  document.querySelectorAll('#reportPeriodPills .filter-pill').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.period === state.reportPeriod);
+  });
+  $('reportCustomRange').hidden = state.reportPeriod !== 'custom';
+  $('reportStart').value = state.reportCustomStart || getEffectiveToday();
+  $('reportEnd').value = state.reportCustomEnd || getEffectiveToday();
+  renderReportPreview();
+  openSheet('reportSheet');
+}
 
-els.pasteBtn.addEventListener('click', async () => {
+function updateWithdrawLivePreview() {
+  const targetDate = $('withdrawDate').value;
+  const amount = Number($('withdrawAmount').value) || 0;
+  $('withdrawAmountFmt').textContent = formatRupiah(amount);
+
+  if (!targetDate || amount <= 0) {
+    $('withdrawLivePreview').textContent = 'Isi tanggal tarik & nominal untuk melihat perhitungan deadline cair.';
+    return;
+  }
+
+  const st = computeWithdrawalStatus(
+    { targetDate, amount, kind: $('withdrawKind').value },
+    state.porto,
+    getCurrentCash(),
+    getEffectiveToday()
+  );
+  const wkTxt = st.isTargetWeekend
+    ? `Tanggal tarik jatuh di Sabtu/Minggu → dana harus cair paling lambat <b>Jumat ${formatShortDM(st.deadlineDate)}</b>.`
+    : `Deadline cair bank: <b>${formatShortDM(st.deadlineDate)}</b>.`;
+  const holdTxt =
+    st.holdAmount > 0
+      ? `Dapur aktif cair tepat waktu: ${formatCompactRp(st.incomingBeforeDeadline)} · <b>Rem saldo hari ini: ${formatRupiah(st.holdAmount)}</b>.`
+      : `Dapur aktif cair tepat waktu (${formatCompactRp(st.incomingBeforeDeadline)}) sudah cukup — tidak perlu tahan saldo tambahan.`;
+
+  $('withdrawLivePreview').innerHTML = `${wkTxt}<br/>${holdTxt}`;
+}
+
+function openWithdrawSheet() {
+  const plan = state.withdrawalPlan;
+  $('withdrawDate').value = plan?.targetDate || getEffectiveToday();
+  $('withdrawAmount').value = plan?.amount || '';
+  $('withdrawKind').value = plan?.kind || 'profit';
+  $('withdrawNote').value = plan?.note || '';
+  $('clearWithdrawBtn').hidden = !plan;
+  updateWithdrawLivePreview();
+  openSheet('withdrawSheet');
+}
+
+function openMutationSheet(presetType = 'transfer_profit', presetAmount = '') {
+  $('mutationType').value = presetType;
+  $('mutationDate').value = getEffectiveToday();
+  $('mutationAmount').value = presetAmount ? Math.round(presetAmount) : '';
+  $('mutationNote').value = '';
+  $('mutationAmountFmt').textContent = formatRupiah(presetAmount || 0);
+  openSheet('mutationSheet');
+}
+
+// ==================== Setting Rendering ====================
+function renderSettingPage() {
+  applyTheme(state.theme);
+  $('sortBySelect').value = state.sortBy || 'modal_asc';
+  $('minAprEnabled').checked = Boolean(state.minAprEnabled);
+  $('minAprValue').value = state.minAprValue || 105;
+  $('minAprValueWrap').hidden = !state.minAprEnabled;
+  $('syncPortoEnabled').checked = Boolean(state.syncPortoEnabled);
+  $('myTag').value = state.myTag || 'vivi';
+  $('todayDate').value = state.todayDate || '';
+  $('unitSelect').value = String(state.unit);
+  $('marketCountMeta').textContent = `${state.marketHistory.length} slot dapur tersimpan`;
+}
+
+// ==================== Clipboard & Share Helpers ====================
+async function copyText(text, successMsg) {
+  if (!text) return;
   try {
-    if (navigator.clipboard && navigator.clipboard.readText) {
+    await navigator.clipboard.writeText(text);
+    showToast(successMsg);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    showToast(successMsg);
+  }
+}
+
+function openWhatsApp(text) {
+  if (!text) return;
+  window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
+}
+
+// ==================== Event Wiring ====================
+function bindEvents() {
+  // Bottom nav
+  document.querySelectorAll('.bottom-nav-btn').forEach((btn) => {
+    btn.addEventListener('click', () => switchPage(btn.dataset.page));
+  });
+
+  // Header chip -> Setting
+  $('headerMetaChip').addEventListener('click', () => switchPage('setting'));
+
+  // Toast Undo
+  $('toastUndoBtn').addEventListener('click', () => {
+    if (undoCallback) {
+      const fn = undoCallback;
+      undoCallback = null;
+      $('toast').hidden = true;
+      fn();
+    }
+  });
+
+  // Close sheets
+  document.querySelectorAll('[data-close-sheet]').forEach((btn) => {
+    btn.addEventListener('click', () => closeSheet(btn.dataset.closeSheet));
+  });
+  document.querySelectorAll('.sheet-backdrop').forEach((bd) => {
+    bd.addEventListener('click', (e) => {
+      if (e.target === bd) bd.hidden = true;
+    });
+  });
+
+  // Calculator inputs
+  $('groupInput').addEventListener('input', (e) => {
+    state.groupText = e.target.value;
+    saveState();
+    runParseAndOptimize({ autoSelect: true, captureMarket: true });
+  });
+
+  $('pasteBtn').addEventListener('click', async () => {
+    try {
       const text = await navigator.clipboard.readText();
-      if (text) {
-        state.rawText = text;
-        els.groupInput.value = text;
-        handleCalcInputChange();
-        showToast('Berhasil ditempel');
+      if (!text) {
+        showToast('Clipboard kosong');
         return;
       }
-    }
-  } catch {
-    // Fallback to manual focus
-  }
-  els.groupInput.focus();
-  showToast('Tekan & tahan di kotak teks untuk tempel manual');
-});
-
-els.clearBtn.addEventListener('click', () => {
-  state.rawText = '';
-  els.groupInput.value = '';
-  handleCalcInputChange();
-});
-
-els.copyGroupBtn.addEventListener('click', async () => {
-  const myTag = (state.myTag || 'vivi').trim() || 'vivi';
-  const reply = buildReplyText(state.rawText, getSelectedLineIndices(), myTag);
-  if (!reply) {
-    showToast('Belum ada teks untuk disalin');
-    return;
-  }
-  const ok = await copyToClipboard(reply);
-  showToast(ok ? 'Tersalin' : 'Gagal menyalin');
-});
-
-els.copyMineBtn.addEventListener('click', async () => {
-  const myTag = (state.myTag || 'vivi').trim() || 'vivi';
-  const mine = buildMyLinesOnly(state.rawText, getSelectedLineIndices(), myTag);
-  if (!mine) {
-    showToast('Belum ada dapur terpilih');
-    return;
-  }
-  const ok = await copyToClipboard(mine);
-  showToast(ok ? 'Tersalin' : 'Gagal menyalin');
-});
-
-els.copyTopupBtn.addEventListener('click', async () => {
-  if (currentSummaryTopup <= 0) {
-    showToast('Tidak perlu transfer ke bandar');
-    return;
-  }
-  const fullRupiah = Math.round(currentSummaryTopup * state.unitMultiplier);
-  const ok = await copyToClipboard(String(fullRupiah));
-  showToast(
-    ok
-      ? `Nominal transfer disalin: ${fullRupiah}`
-      : 'Gagal menyalin'
-  );
-});
-
-els.shareWaBtn.addEventListener('click', async () => {
-  const myTag = (state.myTag || 'vivi').trim() || 'vivi';
-  const reply = buildReplyText(state.rawText, getSelectedLineIndices(), myTag);
-  if (!reply) {
-    showToast('Belum ada teks untuk dibagikan');
-    return;
-  }
-  await copyToClipboard(reply);
-  showToast('Tersalin & membuka WhatsApp...');
-  const waUrl = `https://wa.me/?text=${encodeURIComponent(reply)}`;
-  const win = window.open(waUrl, '_blank', 'noopener');
-  if (!win && navigator.share) {
-    try {
-      await navigator.share({ text: reply });
+      state.groupText = text;
+      $('groupInput').value = text;
+      saveState();
+      runParseAndOptimize({ autoSelect: true, captureMarket: true });
+      showToast('Chat ditempel & dihitung');
     } catch {
-      // User cancelled share
+      showToast('Tempel manual di kotak chat (izin clipboard diblokir)');
+      $('groupInput').focus();
     }
-  }
-});
+  });
 
-els.saveSelectedToPortoBtn.addEventListener('click', () => {
-  const chosen = currentOffers.filter((o) => currentSelectedIds.has(o.id));
-  if (chosen.length === 0) {
-    showToast('Belum ada dapur terpilih');
-    return;
-  }
-  const investDate = state.today || getDeviceTodayISO();
-  for (const o of chosen) {
-    portoEntries.push(
-      enrichPortoEntry({
-        investDate,
-        cairDate: o.cairDate,
-        modal: o.modal,
-        profit: o.profit,
-        isCair: false,
-        note: 'Dari Calculator',
-      })
+  $('clearBtn').addEventListener('click', () => {
+    const prev = state.groupText;
+    if (!prev) return;
+    state.groupText = '';
+    $('groupInput').value = '';
+    selectedIds = new Set();
+    saveState();
+    runParseAndOptimize({ autoSelect: false, captureMarket: false });
+    showToast('Chat dihapus', () => {
+      state.groupText = prev;
+      $('groupInput').value = prev;
+      saveState();
+      runParseAndOptimize({ autoSelect: true, captureMarket: false });
+    });
+  });
+
+  $('uangGue').addEventListener('input', (e) => {
+    state.uangGue = e.target.value;
+    saveState();
+    runOptimizer();
+    renderCalculatorResults();
+  });
+
+  $('saldoBandar').addEventListener('input', (e) => {
+    state.saldoBandar = e.target.value;
+    saveState();
+    runOptimizer();
+    renderCalculatorResults();
+  });
+
+  $('syncFromPortoBtn').addEventListener('click', () => {
+    const ledger = computeInvestorLedger(state.porto, state.mutations);
+    state.uangGue = String(Math.round(ledger.estimatedCashOnHand));
+    $('uangGue').value = state.uangGue;
+    saveState();
+    runOptimizer();
+    renderCalculatorResults();
+    showToast(`Diisi ${formatRupiah(ledger.estimatedCashOnHand)} dari kas bebas Portofolio`);
+  });
+
+  $('modePerDay').addEventListener('click', () => {
+    state.mode = 'perDay';
+    saveState();
+    runOptimizer();
+    renderCalculatorResults();
+  });
+
+  $('modeTotal').addEventListener('click', () => {
+    state.mode = 'total';
+    saveState();
+    runOptimizer();
+    renderCalculatorResults();
+  });
+
+  $('recalcBtn').addEventListener('click', () => {
+    runOptimizer();
+    renderCalculatorResults();
+    showToast('Pilihan dihitung ulang otomatis');
+  });
+
+  // Offer card click / toggle
+  $('offersList').addEventListener('click', (e) => {
+    const card = e.target.closest('.offer-card');
+    if (!card || card.classList.contains('is-taken')) return;
+    const id = card.dataset.offerId;
+    if (selectedIds.has(id)) selectedIds.delete(id);
+    else selectedIds.add(id);
+    renderCalculatorResults();
+  });
+
+  $('offersList').addEventListener('keydown', (e) => {
+    if (e.key !== ' ' && e.key !== 'Enter') return;
+    const card = e.target.closest('.offer-card');
+    if (!card || card.classList.contains('is-taken')) return;
+    e.preventDefault();
+    const id = card.dataset.offerId;
+    if (selectedIds.has(id)) selectedIds.delete(id);
+    else selectedIds.add(id);
+    renderCalculatorResults();
+  });
+
+  $('saveSelectedToPortoBtn').addEventListener('click', saveSelectedOffersToPorto);
+
+  $('copyGroupBtn').addEventListener('click', () => {
+    const lineIdx = new Set(
+      parsedResult.offers.filter((o) => selectedIds.has(o.id)).map((o) => o.lineIndex)
     );
-  }
-  savePorto(portoEntries);
-  updatePortoNavBadge();
-  showToast(`${chosen.length} dapur dicatat ke Porto`);
-});
-
-// Porto form events
-for (const inp of [els.portoInvestDate, els.portoCairDate, els.portoModal, els.portoProfit]) {
-  inp.addEventListener('input', updatePortoLivePreview);
-}
-
-els.portoForm.addEventListener('submit', (e) => {
-  e.preventDefault();
-  const modal = Number(els.portoModal.value);
-  const profit = Number(els.portoProfit.value);
-  if (!(modal > 0)) {
-    showToast('Modal harus lebih dari 0');
-    return;
-  }
-  const entry = enrichPortoEntry({
-    id: editingPortoId || undefined,
-    investDate: els.portoInvestDate.value || getDeviceTodayISO(),
-    cairDate: els.portoCairDate.value || els.portoInvestDate.value || getDeviceTodayISO(),
-    modal,
-    profit: Math.max(0, profit || 0),
-    isCair: els.portoIsCair.checked,
-    note: els.portoNote.value,
+    const txt = buildReplyText(state.groupText, lineIdx, state.myTag || 'vivi');
+    copyText(txt, 'Balasan grup tersalin');
   });
 
-  if (editingPortoId) {
-    portoEntries = portoEntries.map((item) => (item.id === editingPortoId ? entry : item));
-    showToast('Catatan diperbarui');
-  } else {
-    portoEntries.push(entry);
-    showToast('Disimpan ke Porto');
-  }
-
-  savePorto(portoEntries);
-  resetPortoForm();
-  renderPorto();
-});
-
-els.portoCancelEditBtn.addEventListener('click', () => {
-  resetPortoForm();
-});
-
-for (const pill of els.portoFilterPills) {
-  pill.addEventListener('click', () => {
-    portoFilter = pill.dataset.filter;
-    for (const p of els.portoFilterPills) {
-      p.classList.toggle('active', p === pill);
+  $('copyMineBtn').addEventListener('click', () => {
+    const lineIdx = new Set(
+      parsedResult.offers.filter((o) => selectedIds.has(o.id)).map((o) => o.lineIndex)
+    );
+    const txt = buildMyLinesOnly(state.groupText, lineIdx, state.myTag || 'vivi');
+    if (!txt) {
+      showToast('Belum ada dapur yang dipilih');
+      return;
     }
-    renderPorto();
+    copyText(txt, 'Dapur pilihan tersalin');
+  });
+
+  $('shareWaBtn').addEventListener('click', () => {
+    const lineIdx = new Set(
+      parsedResult.offers.filter((o) => selectedIds.has(o.id)).map((o) => o.lineIndex)
+    );
+    const txt = buildReplyText(state.groupText, lineIdx, state.myTag || 'vivi');
+    openWhatsApp(txt);
+  });
+
+  $('copyTopupBtn').addEventListener('click', () => {
+    const selectedOffers = parsedResult.offers.filter((o) => selectedIds.has(o.id));
+    const summary = computeSummary(selectedOffers, {
+      uangGue: Number(state.uangGue) || 0,
+      saldoBandar: Number(state.saldoBandar) || 0,
+    });
+    const plain = String(Math.round(summary.topup * state.unit));
+    copyText(plain, `Nominal ${plain} tersalin`);
+  });
+
+  // Portofolio controls
+  $('trendWeekBtn').addEventListener('click', () => {
+    state.trendGranularity = 'week';
+    saveState();
+    renderTrendChart();
+  });
+  $('trendDayBtn').addEventListener('click', () => {
+    state.trendGranularity = 'day';
+    saveState();
+    renderTrendChart();
+  });
+
+  $('openReportBtn').addEventListener('click', openReportSheet);
+  $('openWithdrawPlanBtn').addEventListener('click', openWithdrawSheet);
+  $('openMutationBtn').addEventListener('click', () => openMutationSheet());
+  $('toggleManualFormBtn').addEventListener('click', () => {
+    const sec = $('manualPortoSection');
+    sec.hidden = !sec.hidden;
+    if (!sec.hidden && !editingPortoId) resetManualPortoForm();
+  });
+  $('portoCancelEditBtn').addEventListener('click', () => {
+    editingPortoId = null;
+    $('manualPortoSection').hidden = true;
+  });
+
+  ['portoInvestDate', 'portoCairDate', 'portoModal', 'portoProfit'].forEach((id) => {
+    $(id).addEventListener('input', updateManualPortoPreview);
+  });
+
+  $('portoForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const entry = enrichPortoEntry({
+      id: editingPortoId || undefined,
+      investDate: $('portoInvestDate').value,
+      cairDate: $('portoCairDate').value,
+      modal: Number($('portoModal').value) || 0,
+      profit: Number($('portoProfit').value) || 0,
+      note: $('portoNote').value,
+      isCair: $('portoIsCair').checked,
+    });
+
+    if (editingPortoId) {
+      const idx = state.porto.findIndex((x) => x.id === editingPortoId);
+      if (idx !== -1) state.porto[idx] = entry;
+      editingPortoId = null;
+      showToast('Catatan dapur diperbarui');
+    } else {
+      state.porto.push(entry);
+      showToast('Dapur disimpan ke Portofolio');
+    }
+    saveState();
+    $('manualPortoSection').hidden = true;
+    resetManualPortoForm();
+    renderPortoPage();
+  });
+
+  $('portoTabDeals').addEventListener('click', () => {
+    state.portoSubtab = 'deals';
+    saveState();
+    renderPortoPage();
+  });
+  $('portoTabMutations').addEventListener('click', () => {
+    state.portoSubtab = 'mutations';
+    saveState();
+    renderPortoPage();
+  });
+
+  document.querySelectorAll('#portoDealFilters .filter-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.portoFilter = btn.dataset.filter;
+      saveState();
+      renderPortoDealsList();
+    });
+  });
+
+  // Report sheet
+  document.querySelectorAll('#reportPeriodPills .filter-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.reportPeriod = btn.dataset.period;
+      document.querySelectorAll('#reportPeriodPills .filter-pill').forEach((b) =>
+        b.classList.toggle('active', b === btn)
+      );
+      $('reportCustomRange').hidden = state.reportPeriod !== 'custom';
+      saveState();
+      renderReportPreview();
+    });
+  });
+  $('reportStart').addEventListener('input', (e) => {
+    state.reportCustomStart = e.target.value;
+    renderReportPreview();
+  });
+  $('reportEnd').addEventListener('input', (e) => {
+    state.reportCustomEnd = e.target.value;
+    renderReportPreview();
+  });
+  $('copyReportBtn').addEventListener('click', () =>
+    copyText($('reportPreview').textContent, 'Laporan investor tersalin')
+  );
+  $('shareReportWaBtn').addEventListener('click', () =>
+    openWhatsApp($('reportPreview').textContent)
+  );
+
+  // Withdrawal plan sheet
+  ['withdrawDate', 'withdrawAmount', 'withdrawKind'].forEach((id) => {
+    $(id).addEventListener('input', updateWithdrawLivePreview);
+  });
+  $('withdrawForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    state.withdrawalPlan = {
+      targetDate: $('withdrawDate').value,
+      amount: Number($('withdrawAmount').value) || 0,
+      kind: $('withdrawKind').value,
+      note: $('withdrawNote').value.trim(),
+    };
+    saveState();
+    closeSheet('withdrawSheet');
+    runOptimizer();
+    renderCalculatorResults();
+    if (state.activePage === 'porto') renderPortoPage();
+    showToast('Rem saldo penarikan diaktifkan');
+  });
+  $('clearWithdrawBtn').addEventListener('click', () => {
+    const prev = state.withdrawalPlan;
+    state.withdrawalPlan = null;
+    saveState();
+    closeSheet('withdrawSheet');
+    runOptimizer();
+    renderCalculatorResults();
+    if (state.activePage === 'porto') renderPortoPage();
+    showToast('Rem saldo dihapus', () => {
+      state.withdrawalPlan = prev;
+      saveState();
+      runOptimizer();
+      renderCalculatorResults();
+      if (state.activePage === 'porto') renderPortoPage();
+    });
+  });
+
+  // Mutation sheet
+  $('mutationAmount').addEventListener('input', (e) => {
+    $('mutationAmountFmt').textContent = formatRupiah(e.target.value);
+  });
+  $('mutationForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const mut = {
+      id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      type: $('mutationType').value,
+      date: $('mutationDate').value || getEffectiveToday(),
+      amount: Math.max(0, Number($('mutationAmount').value) || 0),
+      note: $('mutationNote').value.trim(),
+    };
+    if (mut.amount <= 0) return;
+    state.mutations.push(mut);
+    saveState();
+    closeSheet('mutationSheet');
+    renderPortoPage();
+    showToast(`${MUTATION_LABELS[mut.type]} tercatat`);
+  });
+
+  // Setting controls
+  document.querySelectorAll('[data-theme-opt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      applyTheme(btn.dataset.themeOpt);
+      saveState();
+    });
+  });
+
+  $('sortBySelect').addEventListener('change', (e) => {
+    state.sortBy = e.target.value;
+    saveState();
+    renderCalculatorResults();
+  });
+
+  $('minAprEnabled').addEventListener('change', (e) => {
+    state.minAprEnabled = e.target.checked;
+    $('minAprValueWrap').hidden = !state.minAprEnabled;
+    saveState();
+    runOptimizer();
+    renderCalculatorResults();
+  });
+
+  $('minAprValue').addEventListener('input', (e) => {
+    const v = Number(e.target.value);
+    if (v >= 50 && v <= 400) {
+      state.minAprValue = v;
+      saveState();
+      runOptimizer();
+      renderCalculatorResults();
+    }
+  });
+
+  $('syncPortoEnabled').addEventListener('change', (e) => {
+    state.syncPortoEnabled = e.target.checked;
+    saveState();
+    renderCalculatorMeta();
+  });
+
+  $('myTag').addEventListener('input', (e) => {
+    state.myTag = e.target.value;
+    saveState();
+    runParseAndOptimize({ autoSelect: false, captureMarket: false });
+  });
+
+  $('todayDate').addEventListener('change', (e) => {
+    state.todayDate = e.target.value;
+    saveState();
+    runParseAndOptimize({ autoSelect: true, captureMarket: false });
+  });
+
+  $('resetTodayBtn').addEventListener('click', () => {
+    state.todayDate = '';
+    $('todayDate').value = '';
+    saveState();
+    runParseAndOptimize({ autoSelect: true, captureMarket: false });
+    showToast('Tanggal patokan kembali ke hari ini');
+  });
+
+  $('unitSelect').addEventListener('change', (e) => {
+    state.unit = Number(e.target.value) === 1 ? 1 : 1000;
+    saveState();
+    renderCalculatorResults();
+    if (state.activePage === 'porto') renderPortoPage();
+  });
+
+  // Import WA Chat (.txt) — strictly additive merge + dedup
+  $('importWaBtn').addEventListener('click', () => $('importWaInput').click());
+  $('importWaInput').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsedSnaps = parseWhatsAppChatHistory(text);
+      const merged = mergeMarketSnapshots(state.marketHistory, parsedSnaps);
+      state.marketHistory = merged.records;
+      saveState();
+      renderSettingPage();
+      showToast(`+${merged.addedCount} slot baru masuk (${merged.skippedCount} duplikat dilewati)`);
+    } catch {
+      showToast('Gagal membaca file chat WA');
+    }
+  });
+
+  // Export / Import JSON backup
+  $('exportDataBtn').addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `dapur-calc-backup-${getSystemTodayISO()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Backup JSON diunduh');
+  });
+
+  $('importDataBtn').addEventListener('click', () => $('importFileInput').click());
+  $('importFileInput').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const incoming = JSON.parse(await file.text());
+      // Merge marketHistory additively even on backup restore so nothing is lost
+      const mergedMarket = mergeMarketSnapshots(
+        state.marketHistory,
+        Array.isArray(incoming.marketHistory) ? incoming.marketHistory : []
+      );
+      state = {
+        ...defaultState(),
+        ...incoming,
+        marketHistory: mergedMarket.records,
+      };
+      saveState();
+      hydrateInputs();
+      applyTheme(state.theme);
+      runParseAndOptimize({ autoSelect: true, captureMarket: false });
+      renderPortoBadge();
+      renderSettingPage();
+      showToast('Backup berhasil diimpor');
+    } catch {
+      showToast('File backup tidak valid');
+    }
+  });
+
+  $('clearPortoBtn').addEventListener('click', () => {
+    if (state.porto.length === 0 && state.mutations.length === 0) {
+      showToast('Portofolio sudah kosong');
+      return;
+    }
+    const prevPorto = state.porto.slice();
+    const prevMut = state.mutations.slice();
+    state.porto = [];
+    state.mutations = [];
+    saveState();
+    renderPortoBadge();
+    showToast('Semua catatan portofolio dihapus', () => {
+      state.porto = prevPorto;
+      state.mutations = prevMut;
+      saveState();
+      renderPortoBadge();
+      if (state.activePage === 'porto') renderPortoPage();
+    });
+  });
+
+  // PWA install prompt
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    $('installBtn').hidden = false;
+  });
+  $('installBtn').addEventListener('click', async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice;
+    deferredInstallPrompt = null;
+    $('installBtn').hidden = true;
+  });
+
+  // System theme change listener
+  window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+    if (state.theme === 'system') applyTheme('system');
   });
 }
 
-// Setting backup & reset events
-els.exportDataBtn.addEventListener('click', () => {
-  const payload = {
-    version: 1,
-    exportedAt: new Date().toISOString(),
-    state,
-    porto: portoEntries,
-  };
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `dapur-calc-backup-${getDeviceTodayISO()}.json`;
-  a.click();
-  URL.revokeObjectURL(url);
-  showToast('Backup diunduh');
-});
-
-els.importDataBtn.addEventListener('click', () => {
-  els.importFileInput.click();
-});
-
-els.importFileInput.addEventListener('change', async (e) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
-  try {
-    const parsed = JSON.parse(await file.text());
-    if (Array.isArray(parsed.porto)) {
-      portoEntries = parsed.porto.map(enrichPortoEntry);
-      savePorto(portoEntries);
-    }
-    if (parsed.state && typeof parsed.state === 'object') {
-      Object.assign(state, parsed.state);
-      saveState(state);
-    }
-    syncInputsFromState();
-    renderCalculator();
-    renderPorto();
-    showToast('Backup berhasil di-import');
-  } catch {
-    showToast('File backup tidak valid');
-  } finally {
-    els.importFileInput.value = '';
-  }
-});
-
-els.clearPortoBtn.addEventListener('click', () => {
-  if (portoEntries.length === 0) {
-    showToast('Porto sudah kosong');
-    return;
-  }
-  if (window.confirm('Yakin hapus semua catatan portofolio?')) {
-    portoEntries = [];
-    savePorto(portoEntries);
-    resetPortoForm();
-    renderPorto();
-    showToast('Semua catatan Porto dihapus');
-  }
-});
-
-// PWA Install prompt
-window.addEventListener('beforeinstallprompt', (e) => {
-  e.preventDefault();
-  deferredInstallPrompt = e;
-  els.installBtn.hidden = false;
-});
-
-els.installBtn.addEventListener('click', async () => {
-  if (!deferredInstallPrompt) return;
-  deferredInstallPrompt.prompt();
-  await deferredInstallPrompt.userChoice;
-  deferredInstallPrompt = null;
-  els.installBtn.hidden = true;
-});
-
-window.addEventListener('appinstalled', () => {
-  deferredInstallPrompt = null;
-  els.installBtn.hidden = true;
-});
-
-// Service Worker registration
-if ('serviceWorker' in navigator) {
-  const registerSW = () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
-  };
-  if (document.readyState === 'complete') {
-    registerSW();
-  } else {
-    window.addEventListener('load', registerSW);
-  }
+function hydrateInputs() {
+  $('groupInput').value = state.groupText || '';
+  $('uangGue').value = state.uangGue || '';
+  $('saldoBandar').value = state.saldoBandar || '';
 }
 
-// Handle incoming Web Share Target (from WhatsApp Share on Android PWA)
-function handleIncomingShareTarget() {
+function checkSharedTextParam() {
   const params = new URLSearchParams(window.location.search);
-  const sharedText = params.get('text') || params.get('title');
-  if (sharedText && sharedText.trim()) {
-    state.rawText = sharedText.trim();
+  const shared = params.get('text') || params.get('title');
+  if (shared && shared.trim()) {
+    state.groupText = shared.trim();
     state.activePage = 'calculator';
-    manualSelectedIds = null;
-    saveState(state);
-    const cleanUrl = window.location.pathname + window.location.hash;
-    window.history.replaceState({}, document.title, cleanUrl);
+    saveState();
+    window.history.replaceState({}, '', window.location.pathname);
   }
 }
 
-// Initial render
-handleIncomingShareTarget();
-syncInputsFromState();
-resetPortoForm();
-updatePortoNavBadge();
-renderCalculator();
-switchPage(state.activePage);
+function init() {
+  checkSharedTextParam();
+  applyTheme(state.theme);
+  hydrateInputs();
+  bindEvents();
+  runParseAndOptimize({ autoSelect: true, captureMarket: false });
+  renderPortoBadge();
+  switchPage(state.activePage);
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+}
+
+init();

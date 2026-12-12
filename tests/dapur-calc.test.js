@@ -4,13 +4,28 @@ import {
   parseGroupMessage,
   buildReplyText,
   buildMyLinesOnly,
+  isWeekendDate,
+  prevBusinessDayISO,
+  nextBusinessDayISO,
 } from '../parser.js';
 import {
   optimizeSelection,
   computeSummary,
   isBetterState,
 } from '../optimizer.js';
-import { enrichPortoEntry, computePortoSummary } from '../porto.js';
+import {
+  enrichPortoEntry,
+  computePortoSummary,
+  computeInvestorLedger,
+  computeWithdrawalStatus,
+  buildInvestorReport,
+} from '../porto.js';
+import {
+  getAprTier,
+  mergeMarketSnapshots,
+  parseWhatsAppChatHistory,
+  computeMarketTrend,
+} from '../market.js';
 
 const TODAY = '2026-11-15';
 
@@ -273,4 +288,125 @@ test('Porto: computePortoSummary aggregates active vs cair and weighted avg yiel
   assert.equal(summary.totalModal, 30000);
   assert.equal(summary.totalProfit, 800);
   assert.ok(summary.avgYieldPerDay > 0);
+});
+
+test('Business day helpers: weekend detection & Friday/Monday shifts', () => {
+  // 2026-12-12 is Saturday, 2026-12-13 is Sunday
+  assert.equal(isWeekendDate('2026-12-12'), true);
+  assert.equal(isWeekendDate('2026-12-13'), true);
+  assert.equal(isWeekendDate('2026-12-14'), false);
+  assert.equal(prevBusinessDayISO('2026-12-12'), '2026-12-11');
+  assert.equal(prevBusinessDayISO('2026-12-13'), '2026-12-11');
+  assert.equal(nextBusinessDayISO('2026-12-12'), '2026-12-14');
+  assert.equal(nextBusinessDayISO('2026-12-13'), '2026-12-14');
+});
+
+test('Optimizer: minApr filter skips low-APR offers', () => {
+  const res = parseGroupMessage(
+    ['10000 + 200 = 25/11', '10000 + 350 = 22/11'].join('\n'),
+    { today: '2026-11-15', myTag: 'vivi' }
+  );
+  // First offer: 200/10000 / 10 * 365 = 73% APR
+  // Second offer: 350/10000 / 7 * 365 = 182.5% APR
+  const opt = optimizeSelection(res.offers, {
+    uangGue: 50000,
+    saldoBandar: 0,
+    minApr: 105,
+  });
+  assert.equal(opt.selectedOffers.length, 1);
+  assert.equal(opt.selectedOffers[0].profit, 350);
+});
+
+test('Optimizer: withdrawal hold allows short offers before deadline but holds cash against long offers', () => {
+  // Today: 2026-12-11 (Fri). Withdrawal deadline: 2026-12-16 (Wed).
+  // Capacity = 20000, holdAmount = 15000 => maxLongCapacity = 5000.
+  const res = parseGroupMessage(
+    [
+      '10000 + 200 = 15/12', // matures Tue 15/12 <= deadline 16/12 (ALLOWED!)
+      '12000 + 400 = 20/12', // matures Sun 20/12 -> Mon 21/12 > deadline (BLOCKED because 12000 > 5000)
+      '4000 + 150 = 18/12',  // matures Fri 18/12 > deadline (ALLOWED because 4000 <= 5000)
+    ].join('\n'),
+    { today: '2026-12-11', myTag: 'vivi' }
+  );
+  const opt = optimizeSelection(res.offers, {
+    uangGue: 20000,
+    saldoBandar: 0,
+    holdAmount: 15000,
+    holdDeadline: '2026-12-16',
+  });
+  const modals = opt.selectedOffers.map((o) => o.modal).sort((a, b) => a - b);
+  assert.deepEqual(modals, [4000, 10000]);
+  assert.equal(opt.summary.violatesHold, false);
+});
+
+test('Investor ledger & withdrawal status calculations', () => {
+  const entries = [
+    { investDate: '2026-12-01', cairDate: '2026-12-08', modal: 10000, profit: 300, isCair: true },
+    { investDate: '2026-12-10', cairDate: '2026-12-16', modal: 10000, profit: 250, isCair: false },
+  ];
+  const mutations = [
+    { id: 'm1', type: 'topup', date: '2026-12-01', amount: 30000 },
+    { id: 'm2', type: 'transfer_profit', date: '2026-12-09', amount: 200 },
+    { id: 'm3', type: 'withdraw_modal', date: '2026-12-09', amount: 5000 },
+  ];
+  const ledger = computeInvestorLedger(entries, mutations);
+  assert.equal(ledger.netModalInvestor, 25000);
+  assert.equal(ledger.realizedProfit, 300);
+  assert.equal(ledger.profitTransferred, 200);
+  assert.equal(ledger.profitUnpaid, 100);
+
+  // Target withdrawal on Saturday 2026-12-19 => deadline Friday 2026-12-18
+  // Active entry matures 2026-12-16 (10250) <= 18/12, so holdAmount = 15000 - 10250 = 4750
+  const hold = computeWithdrawalStatus(
+    { targetDate: '2026-12-19', amount: 15000 },
+    entries,
+    10000,
+    '2026-12-12'
+  );
+  assert.equal(hold.isTargetWeekend, true);
+  assert.equal(hold.deadlineDate, '2026-12-18');
+  assert.equal(hold.incomingBeforeDeadline, 10250);
+  assert.equal(hold.holdAmount, 4750);
+  assert.equal(hold.isSafe, true);
+
+  const report = buildInvestorReport({
+    entries,
+    mutations,
+    period: 'month',
+    unit: 1000,
+    today: '2026-12-12',
+  });
+  assert.ok(report.includes('*LAPORAN PORTOFOLIO DAPUR*'));
+  assert.ok(report.includes('*MUTASI INVESTOR*'));
+});
+
+test('Market history: additive merge never deletes old data & WA parser works', () => {
+  const oldData = [
+    { date: '2026-10-15', modal: 18500, profit: 600, cairDate: '2026-10-23', tenor: 8, apr: 147.97 },
+  ];
+  const waSample = [
+    '15/10/2026, 11:43 am - Liana 54: 18500 + 600 =23/10',
+    '14000 + 400 =23/10',
+    '22/10/2026, 12:10 pm - Liana 54: 10500 + 300 =29/10',
+  ].join('\n');
+
+  const parsed = parseWhatsAppChatHistory(waSample);
+  assert.equal(parsed.length, 3);
+
+  const merged = mergeMarketSnapshots(oldData, parsed);
+  assert.equal(merged.records.length, 3);
+  assert.equal(merged.addedCount, 2);
+  assert.equal(merged.skippedCount, 1);
+
+  // Re-importing a partial file must NOT lose older records
+  const partialMerged = mergeMarketSnapshots(merged.records, [parsed[2]]);
+  assert.equal(partialMerged.records.length, 3);
+  assert.equal(partialMerged.addedCount, 0);
+
+  const trend = computeMarketTrend(merged.records, 'week');
+  assert.equal(trend.series.length, 2);
+  assert.equal(getAprTier(95).tier, 'low');
+  assert.equal(getAprTier(115).tier, 'mid');
+  assert.equal(getAprTier(135).tier, 'good');
+  assert.equal(getAprTier(165).tier, 'top');
 });

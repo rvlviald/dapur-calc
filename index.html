@@ -1,13 +1,13 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="id" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Dapur Calc — Hitung Dapur Terbaik</title>
-  <meta name="description" content="Kalkulator offline-first buat milih dapur paling cuan, catat portofolio, dan bikin balasan grup WhatsApp." />
+  <title>Dapur Calc — Ledger &amp; Kalkulator Dapur</title>
+  <meta name="description" content="Kalkulator offline-first untuk memilih dapur terbaik, memantau trend APR pasar, rem saldo penarikan investor, dan laporan portofolio." />
 
-  <meta name="theme-color" content="#15803d" media="(prefers-color-scheme: light)" />
-  <meta name="theme-color" content="#0f291a" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#0C0D0F" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#F6F7F8" media="(prefers-color-scheme: light)" />
 
   <!-- iOS PWA support -->
   <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -17,51 +17,69 @@
 
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+
+  <!-- Apply theme before first paint (Vault doctrine: zero light/dark flash) -->
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem('dapur_calc_state_v2') || localStorage.getItem('dapur_calc_state_v1');
+        var pref = raw ? (JSON.parse(raw).theme || 'dark') : 'dark';
+        var eff = pref === 'system'
+          ? (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+          : pref;
+        document.documentElement.setAttribute('data-theme', eff);
+      } catch (e) {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+    })();
+  </script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Roboto+Mono:wght@400;500;600&family=Roboto:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <header class="app-header">
-    <div class="header-top">
+    <div class="header-inner">
       <div class="header-brand">
-        <img src="./icons/icon-192.png" alt="" class="brand-icon" width="32" height="32" />
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <rect x="3" y="2.5" width="14" height="15" rx="2.5" />
+            <line x1="6.5" y1="6.5" x2="13.5" y2="6.5" />
+            <line x1="6.5" y1="10" x2="11.5" y2="10" />
+            <line x1="6.5" y1="13.5" x2="13.5" y2="13.5" />
+            <line x1="6.5" y1="15.2" x2="13.5" y2="15.2" />
+          </svg>
+        </span>
         <div>
-          <h1>Dapur Calc</h1>
-          <p class="subtitle">Pilih dapur cuan, catat porto, balas grup</p>
+          <h1 id="pageTitle">Calculator</h1>
+          <p id="pageSubtitle" class="subtitle">Hitung APR dapur &amp; susun balasan grup</p>
         </div>
       </div>
       <div class="header-actions">
-        <button id="installBtn" class="btn btn-sm btn-install" type="button" hidden>
+        <button id="headerMetaChip" class="chip-btn wm-num" type="button" title="Ubah identitas atau tanggal di Setting">
+          <span id="calcMetaChip">vivi · Hari ini</span>
+        </button>
+        <button id="installBtn" class="btn btn-sm btn-primary" type="button" hidden>
           Install
         </button>
       </div>
     </div>
-
-    <nav class="top-nav" role="tablist" aria-label="Halaman utama">
-      <button id="navCalculator" class="nav-tab active" type="button" role="tab" aria-selected="true" data-page="calculator">
-        Calculator
-      </button>
-      <button id="navPorto" class="nav-tab" type="button" role="tab" aria-selected="false" data-page="porto">
-        Porto <span id="portoNavBadge" class="nav-badge" hidden>0</span>
-      </button>
-      <button id="navSetting" class="nav-tab" type="button" role="tab" aria-selected="false" data-page="setting">
-        Setting
-      </button>
-    </nav>
   </header>
 
   <main class="container">
     <!-- ==================== PAGE 1: CALCULATOR ==================== -->
     <div id="pageCalculator" class="page-view">
+      <!-- Active Withdrawal Hold Banner (only visible when a withdrawal plan is set) -->
+      <section id="calcHoldBanner" class="hold-banner" hidden aria-live="polite"></section>
+
       <section class="card section-paste" aria-labelledby="paste-heading">
         <div class="section-head">
           <h2 id="paste-heading">1. Chat Grup</h2>
           <div class="btn-row">
-            <button id="pasteBtn" class="btn btn-sm btn-primary" type="button">
-              Tempel Chat
-            </button>
-            <button id="clearBtn" class="btn btn-sm btn-ghost" type="button">
-              Hapus Chat
-            </button>
+            <button id="pasteBtn" class="btn btn-sm btn-primary" type="button">Tempel Chat</button>
+            <button id="clearBtn" class="btn btn-sm btn-quiet" type="button">Hapus</button>
           </div>
         </div>
         <textarea
@@ -74,47 +92,55 @@
 
       <section class="card section-inputs" aria-labelledby="inputs-heading">
         <div class="section-head">
-          <h2 id="inputs-heading">2. Modal</h2>
-          <button id="goSettingChip" class="chip-btn" type="button" title="Ubah tag nama atau tanggal di Setting">
-            <span id="calcMetaChip">vivi • Hari ini</span>
+          <h2 id="inputs-heading">2. Modal Tersedia</h2>
+          <button id="syncFromPortoBtn" class="chip-btn" type="button" hidden title="Isi otomatis dari sisa kas Portofolio">
+            Sinkron Porto
           </button>
         </div>
         <div class="input-grid">
           <div class="field">
-            <label for="uangGue">Uang gue <span class="unit-badge" id="unitLabel1">(×1.000)</span></label>
-            <input id="uangGue" type="number" inputmode="numeric" min="0" step="1" placeholder="40000" />
-            <div class="field-hint" id="uangGueFmt">Rp 0</div>
+            <label for="uangGue">Uang di rekening <span class="unit-badge" id="unitLabel1">(×1.000)</span></label>
+            <input id="uangGue" class="wm-num" type="number" inputmode="numeric" min="0" step="1" placeholder="40000" />
+            <div class="field-hint wm-num" id="uangGueFmt">Rp 0</div>
           </div>
           <div class="field">
             <label for="saldoBandar">Saldo bandar <span class="unit-badge" id="unitLabel2">(×1.000)</span></label>
-            <input id="saldoBandar" type="number" inputmode="numeric" min="0" step="1" placeholder="15000" />
-            <div class="field-hint" id="saldoBandarFmt">Rp 0</div>
+            <input id="saldoBandar" class="wm-num" type="number" inputmode="numeric" min="0" step="1" placeholder="15000" />
+            <div class="field-hint wm-num" id="saldoBandarFmt">Rp 0</div>
           </div>
         </div>
-        <div class="modal-total-bar">
-          <span>Total modal (uang gue + saldo bandar)</span>
-          <strong id="totalModalInputFmt">Rp 0</strong>
+        <div class="ledger-total-row">
+          <span>Total modal siap pakai</span>
+          <strong id="totalModalInputFmt" class="wm-num double-rule">Rp 0</strong>
         </div>
       </section>
 
       <div id="calcEmptyGuide" class="empty-state">
-        Tempel chat grup di Langkah 1 untuk lihat pilihan dapur &amp; balasan grup.
+        Tempel chat grup di atas untuk melihat daftar dapur, scale APR tahunan, dan balasan grup otomatis.
       </div>
 
       <div id="calcResultsWrap" class="calc-results-wrap" hidden>
-        <section class="section-controls" aria-label="Mode optimasi">
+        <section class="section-controls" aria-label="Kontrol optimasi">
           <div class="mode-row">
-            <div class="segmented" role="group" aria-label="Mode pilihan">
+            <div class="segmented" role="group" aria-label="Mode optimasi">
               <button id="modePerDay" class="seg-btn active" type="button" data-mode="perDay">
-                Untung/hari terbesar
+                APR / hari tertinggi
               </button>
               <button id="modeTotal" class="seg-btn" type="button" data-mode="total">
-                Total untung terbesar
+                Total profit terbesar
               </button>
             </div>
-            <button id="recalcBtn" class="btn btn-sm btn-outline" type="button">
-              Hitung Ulang
+            <button id="recalcBtn" class="btn btn-sm" type="button">
+              Auto-pilih
             </button>
+          </div>
+
+          <div class="apr-legend" aria-label="Scale warna APR">
+            <span class="legend-item"><i class="dot dot-low"></i>&lt;105%</span>
+            <span class="legend-item"><i class="dot dot-mid"></i>105–120%</span>
+            <span class="legend-item"><i class="dot dot-good"></i>120–150%</span>
+            <span class="legend-item"><i class="dot dot-top"></i>≥150%</span>
+            <span id="activeSortLabel" class="legend-sort">Urut: Modal terkecil</span>
           </div>
 
           <div id="statusBanner" class="status-banner" role="status" aria-live="polite" hidden></div>
@@ -122,30 +148,30 @@
 
         <section class="section-offers" aria-labelledby="offers-heading">
           <div class="section-head">
-            <h2 id="offers-heading">3. Daftar Dapur <span id="offersCount" class="count-pill">0</span></h2>
-            <span id="offersBudgetBadge" class="budget-pill">Sisa: Rp 0</span>
+            <h2 id="offers-heading">3. Daftar Dapur <span id="offersCount" class="count-pill wm-num">0</span></h2>
+            <span id="offersBudgetBadge" class="budget-pill wm-num">Sisa: Rp 0</span>
           </div>
           <div id="offersList" class="offers-list"></div>
         </section>
 
         <section class="card section-reply" aria-labelledby="reply-heading">
           <div class="section-head">
-            <h2 id="reply-heading">4. Balasan untuk Grup</h2>
-            <button id="saveSelectedToPortoBtn" class="btn btn-sm btn-outline" type="button">
-              + Catat ke Porto
+            <h2 id="reply-heading">4. Balasan Grup &amp; Catat</h2>
+            <button id="saveSelectedToPortoBtn" class="btn btn-sm btn-primary" type="button">
+              + Tambah ke Porto
             </button>
           </div>
-          <pre id="replyPreview" class="reply-preview"><code>Belum ada chat yang ditempel.</code></pre>
+          <pre id="replyPreview" class="reply-preview wm-num"><code>Belum ada chat yang ditempel.</code></pre>
           <div class="reply-actions">
             <button id="copyGroupBtn" class="btn btn-primary btn-lg" type="button">
               Copy untuk Grup
             </button>
             <div class="reply-sub-actions">
-              <button id="shareWaBtn" class="btn btn-wa" type="button">
+              <button id="shareWaBtn" class="btn" type="button">
                 Kirim ke WhatsApp
               </button>
-              <button id="copyMineBtn" class="btn btn-outline" type="button">
-                Copy Dapur Saya Saja
+              <button id="copyMineBtn" class="btn" type="button">
+                Copy Pilihan Saja
               </button>
             </div>
           </div>
@@ -153,64 +179,122 @@
       </div>
     </div>
 
-    <!-- ==================== PAGE 2: PORTO ==================== -->
+    <!-- ==================== PAGE 2: PORTOFOLIO ==================== -->
     <div id="pagePorto" class="page-view" hidden>
-      <!-- Portfolio Summary Cards -->
-      <section class="porto-summary-grid" aria-label="Ringkasan portofolio">
-        <div class="card stat-card stat-active">
-          <span class="stat-label">Masih Nunggu (<span id="portoActiveCount">0</span>)</span>
-          <strong id="portoActiveModal" class="stat-value">Rp 0</strong>
-          <span class="stat-sub">Est. profit: <b id="portoActiveProfit">Rp 0</b></span>
-          <span class="stat-sub">Akan cair: <b id="portoActiveCair">Rp 0</b></span>
+      <!-- Needs Attention / Perlu Konfirmasi (Vault Rule 4.1: first block before figures) -->
+      <section id="needsAttentionBlock" class="attention-card" hidden aria-labelledby="attention-heading">
+        <div class="section-head">
+          <h2 id="attention-heading" class="attention-title">Perlu Konfirmasi</h2>
+          <span id="attentionCountBadge" class="count-pill wm-num">0</span>
         </div>
-        <div class="card stat-card stat-cair">
-          <span class="stat-label">Sudah Cair (<span id="portoCairCount">0</span>)</span>
-          <strong id="portoCairModal" class="stat-value">Rp 0</strong>
-          <span class="stat-sub">Profit cair: <b id="portoCairProfit">Rp 0</b></span>
-          <span class="stat-sub">Total cair: <b id="portoCairTotal">Rp 0</b></span>
+        <div id="attentionList" class="attention-list"></div>
+      </section>
+
+      <!-- Card 1: Headline FigureStrip (Vault style: one card divided by hairlines) -->
+      <section class="card figure-strip" aria-label="Ringkasan performa portofolio">
+        <div class="figure-lead">
+          <div class="figure-lead-main">
+            <span class="figure-label">Rata-rata interest (APR)</span>
+            <strong id="portoAvgApr" class="figure-hero wm-num">—</strong>
+            <span id="portoAvgAprSub" class="figure-meta wm-num">Belum ada data investasi</span>
+          </div>
+          <div class="figure-lead-side">
+            <span class="figure-label">Total profit</span>
+            <strong id="portoTotalProfit" class="figure-val is-green wm-num double-rule">Rp 0</strong>
+            <span id="portoAvgTenor" class="figure-meta wm-num">Tenor rata-rata —</span>
+          </div>
         </div>
-        <div class="card stat-card stat-total">
-          <div class="stat-total-row">
-            <div>
-              <span class="stat-label">Total Sudah Di-invest (<span id="portoTotalCount">0</span> dapur)</span>
-              <strong id="portoTotalModal" class="stat-value">Rp 0</strong>
-            </div>
-            <div class="stat-total-right">
-              <span class="stat-label">Total Profit</span>
-              <strong id="portoTotalProfit" class="stat-value is-green">Rp 0</strong>
-              <span class="stat-sub">Rata-rata: <b id="portoAvgYield">0,00%/hr (~0,00%/thn)</b></span>
-            </div>
+
+        <div class="figure-grid-2">
+          <div class="figure-cell">
+            <span class="figure-label">Modal bersih investor</span>
+            <strong id="ledgerNetModal" class="figure-val wm-num">Rp 0</strong>
+            <span id="ledgerModalSub" class="figure-meta wm-num">Catat top-up di Mutasi</span>
+          </div>
+          <div class="figure-cell">
+            <span class="figure-label">Profit belum di-TF</span>
+            <strong id="ledgerProfitUnpaid" class="figure-val wm-num">Rp 0</strong>
+            <span id="ledgerProfitPaidSub" class="figure-meta wm-num">Sudah di-TF: Rp 0</span>
           </div>
         </div>
       </section>
 
-      <!-- Manual Input Form -->
-      <section class="card" aria-labelledby="porto-form-heading">
+      <!-- Card 2: Posisi Dana (Aktif vs Cair) -->
+      <section class="card figure-strip" aria-label="Posisi dana aktif dan cair">
+        <div class="figure-grid-2">
+          <div class="figure-cell">
+            <span class="figure-label">Sedang berjalan (<span id="portoActiveCount" class="wm-num">0</span>)</span>
+            <strong id="portoActiveModal" class="figure-val wm-num">Rp 0</strong>
+            <span class="figure-meta wm-num">Est. profit <b id="portoActiveProfit">Rp 0</b></span>
+            <span class="figure-meta wm-num" id="portoNearestCair">Cair terdekat: —</span>
+          </div>
+          <div class="figure-cell">
+            <span class="figure-label">Sudah cair (<span id="portoCairCount" class="wm-num">0</span>)</span>
+            <strong id="portoCairModal" class="figure-val wm-num">Rp 0</strong>
+            <span class="figure-meta wm-num">Profit cair <b id="portoCairProfit" class="is-green">Rp 0</b></span>
+            <span class="figure-meta wm-num">Total cair <b id="portoCairTotal">Rp 0</b></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Card 3: Trend APR Pasar (Linear Vault Chart) -->
+      <section class="card trend-card" aria-labelledby="trend-heading">
         <div class="section-head">
-          <h2 id="porto-form-heading">Catat Investasi Manual</h2>
-          <button id="portoCancelEditBtn" class="btn btn-sm btn-ghost" type="button" hidden>
-            Batal edit
+          <div>
+            <h2 id="trend-heading">Trend APR Pasar</h2>
+            <p id="trendSummaryLine" class="section-sub wm-num">Otomatis terekam tiap tempel chat grup atau import WA.</p>
+          </div>
+          <div class="segmented segmented-sm" role="group" aria-label="Rentang grafik trend">
+            <button id="trendWeekBtn" class="seg-btn active" type="button" data-gran="week">Minggu</button>
+            <button id="trendDayBtn" class="seg-btn" type="button" data-gran="day">Hari</button>
+          </div>
+        </div>
+        <div id="trendChartWrap" class="trend-chart-wrap"></div>
+      </section>
+
+      <!-- Quick Actions Bar -->
+      <section class="porto-actions-grid" aria-label="Aksi cepat portofolio">
+        <button id="openReportBtn" class="btn btn-primary" type="button">
+          Laporan Chat Investor
+        </button>
+        <button id="openWithdrawPlanBtn" class="btn" type="button">
+          Rencana Tarik Dana
+        </button>
+        <button id="openMutationBtn" class="btn" type="button">
+          Catat Mutasi / TF
+        </button>
+        <button id="toggleManualFormBtn" class="btn" type="button">
+          + Dapur Manual
+        </button>
+      </section>
+
+      <!-- Collapsible Manual Input Form -->
+      <section id="manualPortoSection" class="card" hidden aria-labelledby="porto-form-heading">
+        <div class="section-head">
+          <h2 id="porto-form-heading">Catat Dapur Manual</h2>
+          <button id="portoCancelEditBtn" class="btn btn-sm btn-quiet" type="button">
+            Tutup
           </button>
         </div>
         <form id="portoForm" class="porto-form">
           <div class="input-grid">
             <div class="field">
               <label for="portoInvestDate">Tanggal invest</label>
-              <input id="portoInvestDate" type="date" required />
+              <input id="portoInvestDate" class="wm-num" type="date" required />
             </div>
             <div class="field">
               <label for="portoCairDate">Tanggal cair</label>
-              <input id="portoCairDate" type="date" required />
+              <input id="portoCairDate" class="wm-num" type="date" required />
             </div>
             <div class="field">
               <label for="portoModal">Modal <span class="unit-badge" id="portoUnitLabel1">(×1.000)</span></label>
-              <input id="portoModal" type="number" inputmode="numeric" min="1" step="1" placeholder="14000" required />
-              <div class="field-hint" id="portoModalFmt">Rp 0</div>
+              <input id="portoModal" class="wm-num" type="number" inputmode="numeric" min="1" step="1" placeholder="14000" required />
+              <div class="field-hint wm-num" id="portoModalFmt">Rp 0</div>
             </div>
             <div class="field">
               <label for="portoProfit">Untung <span class="unit-badge" id="portoUnitLabel2">(×1.000)</span></label>
-              <input id="portoProfit" type="number" inputmode="numeric" min="0" step="1" placeholder="350" required />
-              <div class="field-hint" id="portoProfitFmt">Rp 0</div>
+              <input id="portoProfit" class="wm-num" type="number" inputmode="numeric" min="0" step="1" placeholder="350" required />
+              <div class="field-hint wm-num" id="portoProfitFmt">Rp 0</div>
             </div>
           </div>
 
@@ -224,52 +308,107 @@
             <span>Sudah cair</span>
           </label>
 
-          <div id="portoLivePreview" class="porto-live-preview">
-            Tenor: <b>1 hr</b> • Profit/hr: <b>Rp 0</b> • Yield: <b>0,00%/hr</b> (~<b>0,00%/thn</b>, 0,00% total)
+          <div id="portoLivePreview" class="porto-live-preview wm-num">
+            Tenor: <b>1 hr</b> · APR: <b>0,0%/thn</b> · Profit/hr: <b>Rp 0</b>
           </div>
 
           <button id="portoSubmitBtn" class="btn btn-primary btn-lg" type="submit">
-            Simpan ke Porto
+            Simpan ke Portofolio
           </button>
         </form>
       </section>
 
-      <!-- Portfolio List -->
+      <!-- Portfolio List / Mutations Switch -->
       <section class="section-offers" aria-labelledby="porto-list-heading">
         <div class="section-head">
-          <h2 id="porto-list-heading">Daftar Investasi</h2>
-          <div class="filter-pills" role="group" aria-label="Filter status">
+          <div class="segmented segmented-sm" role="group" aria-label="Daftar portofolio">
+            <button id="portoTabDeals" class="seg-btn active" type="button" data-subtab="deals">Daftar Dapur</button>
+            <button id="portoTabMutations" class="seg-btn" type="button" data-subtab="mutations">Mutasi Investor</button>
+          </div>
+          <div id="portoDealFilters" class="filter-pills" role="group" aria-label="Filter status dapur">
             <button class="filter-pill active" type="button" data-filter="all">Semua</button>
-            <button class="filter-pill" type="button" data-filter="pending">Nunggu</button>
+            <button class="filter-pill" type="button" data-filter="pending">Aktif</button>
             <button class="filter-pill" type="button" data-filter="cair">Cair</button>
           </div>
         </div>
-        <div id="portoList" class="offers-list">
-          <div class="empty-state">Belum ada catatan investasi.</div>
-        </div>
+        <h2 id="porto-list-heading" class="sr-only">Daftar Investasi</h2>
+        <div id="portoList" class="offers-list"></div>
+        <div id="mutationsList" class="offers-list" hidden></div>
       </section>
     </div>
 
     <!-- ==================== PAGE 3: SETTING ==================== -->
     <div id="pageSetting" class="page-view" hidden>
+      <section class="card" aria-labelledby="setting-appearance-heading">
+        <h2 id="setting-appearance-heading" class="card-title">Tampilan</h2>
+        <div class="field">
+          <label>Tema aplikasi</label>
+          <div class="segmented" role="group" aria-label="Pilih tema">
+            <button class="seg-btn" type="button" data-theme-opt="dark">Dark</button>
+            <button class="seg-btn" type="button" data-theme-opt="light">Light</button>
+            <button class="seg-btn" type="button" data-theme-opt="system">Sistem</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="setting-calc-heading">
+        <h2 id="setting-calc-heading" class="card-title">Modular Calculator</h2>
+        <div class="setting-stack">
+          <div class="field">
+            <label for="sortBySelect">Urutan daftar dapur</label>
+            <select id="sortBySelect">
+              <option value="modal_asc">Modal terkecil → terbesar (default)</option>
+              <option value="modal_desc">Modal terbesar → terkecil</option>
+              <option value="apr_desc">APR (%/thn) tertinggi</option>
+              <option value="tenor_asc">Tenor terpendek</option>
+            </select>
+            <p class="field-help">Berlaku di daftar dapur Calculator. Urutan balasan grup tetap mengikuti chat asli.</p>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">Batas Min. APR (Auto-pilih)</div>
+              <p class="field-help">Lewati dapur di bawah batas APR saat klik Auto-pilih. Berdasarkan backtest, 105% adalah batas optimal.</p>
+            </div>
+            <label class="switch">
+              <input id="minAprEnabled" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div id="minAprValueWrap" class="field" hidden>
+            <label for="minAprValue">Batas minimum APR (%/tahun)</label>
+            <input id="minAprValue" class="wm-num" type="number" inputmode="numeric" min="50" max="300" step="5" value="105" />
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">Sinkron Saldo Portofolio → Calculator</div>
+              <p class="field-help">Tampilkan tombol cepat isi saldo dari estimasi kas bebas di Portofolio.</p>
+            </div>
+            <label class="switch">
+              <input id="syncPortoEnabled" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+      </section>
+
       <section class="card" aria-labelledby="setting-identity-heading">
-        <h2 id="setting-identity-heading" style="margin-bottom: 12px;">Identitas &amp; Tanggal</h2>
+        <h2 id="setting-identity-heading" class="card-title">Identitas &amp; Satuan</h2>
         <div class="setting-stack">
           <div class="field">
             <label for="myTag">Tanda nama di grup</label>
             <input id="myTag" type="text" placeholder="vivi" autocomplete="off" autocapitalize="none" />
-            <p class="field-help">Nama yang otomatis ditempel di akhir baris dapur pilihan lu.</p>
+            <p class="field-help">Otomatis ditempel di akhir baris dapur pilihan lu.</p>
           </div>
 
           <div class="field">
             <label for="todayDate">Hari ini (patokan hitung tenor)</label>
             <div class="date-row">
-              <input id="todayDate" type="date" />
-              <button id="resetTodayBtn" class="btn btn-sm btn-outline" type="button">
-                Hari ini
-              </button>
+              <input id="todayDate" class="wm-num" type="date" />
+              <button id="resetTodayBtn" class="btn btn-sm" type="button">Hari ini</button>
             </div>
-            <p class="field-help">Ubah kalau lagi proses pesan grup kemarin.</p>
           </div>
 
           <div class="field">
@@ -278,28 +417,30 @@
               <option value="1000">Ribuan (×1.000) — default</option>
               <option value="1">Rupiah penuh (×1)</option>
             </select>
-            <p class="field-help">
-              Kalau grup nulis <code>18500</code> untuk Rp 18.500.000, pakai Ribuan (×1.000).
-            </p>
           </div>
         </div>
       </section>
 
-      <section class="card" aria-labelledby="setting-data-heading">
-        <h2 id="setting-data-heading" style="margin-bottom: 12px;">Data &amp; Backup Offline</h2>
+      <section class="card" aria-labelledby="setting-market-heading">
+        <h2 id="setting-market-heading" class="card-title">Data Trend APR &amp; Backup</h2>
         <div class="setting-stack">
-          <p class="privacy-note" style="margin: 0;">
-            Semua data (modal, chat terakhir, dan portofolio) disimpan 100% lokal di HP lu. Tidak ada server, tidak ada tracking.
-          </p>
+          <div class="info-well">
+            <div>
+              <strong id="marketCountMeta" class="wm-num">0 slot dapur tersimpan</strong>
+              <p class="field-help" style="margin-top: 2px;">
+                Import export chat WhatsApp (<code>.txt</code>) bersifat <b>merge (tambah saja)</b> — data lama tidak akan hilang meski file baru tidak lengkap, duplikat otomatis dilewati.
+              </p>
+            </div>
+            <button id="importWaBtn" class="btn btn-sm btn-primary" type="button">Import Chat WA (.txt)</button>
+            <input id="importWaInput" type="file" accept=".txt,text/plain" hidden />
+          </div>
+
           <div class="reply-sub-actions">
-            <button id="exportDataBtn" class="btn btn-outline" type="button">
-              Export Backup (.json)
-            </button>
-            <button id="importDataBtn" class="btn btn-outline" type="button">
-              Import Backup
-            </button>
+            <button id="exportDataBtn" class="btn" type="button">Export Backup (.json)</button>
+            <button id="importDataBtn" class="btn" type="button">Import Backup</button>
             <input id="importFileInput" type="file" accept="application/json,.json" hidden />
           </div>
+
           <button id="clearPortoBtn" class="btn btn-danger-outline" type="button">
             Hapus Semua Catatan Porto
           </button>
@@ -308,44 +449,188 @@
     </div>
   </main>
 
-  <!-- Sticky Bottom Summary Bar (Calculator only) -->
-  <footer id="stickySummary" class="sticky-summary" aria-label="Ringkasan modal dan topup">
+  <!-- Sticky Bottom Summary Bar (Calculator only, sits above Bottom Nav) -->
+  <div id="stickySummary" class="sticky-summary" aria-label="Ringkasan modal dan topup">
     <div class="summary-inner">
       <div class="summary-topup">
-        <span class="summary-label">Topup bandar yang harus dikirim</span>
+        <span class="summary-label">Topup bandar</span>
         <div class="summary-topup-right">
-          <strong id="summaryTopup" class="topup-value is-zero">Tidak perlu topup</strong>
-          <button id="copyTopupBtn" class="btn btn-sm btn-outline" type="button" hidden>
-            Copy
-          </button>
+          <strong id="summaryTopup" class="topup-value wm-num is-zero">Tidak perlu topup</strong>
+          <button id="copyTopupBtn" class="btn btn-xs" type="button" hidden>Copy</button>
         </div>
       </div>
       <div class="summary-metrics">
         <div class="metric">
-          <span>Modal terpilih</span>
-          <strong id="summaryModal">Rp 0</strong>
+          <span>Modal</span>
+          <strong id="summaryModal" class="wm-num">Rp 0</strong>
         </div>
         <div class="metric">
-          <span>Transfer ke bandar</span>
-          <strong id="summaryTransferBandar">Rp 0</strong>
-        </div>
-        <div class="metric">
-          <span>Profit / hari</span>
-          <strong id="summaryProfitDay">Rp 0</strong>
+          <span>Avg APR</span>
+          <strong id="summaryAvgApr" class="wm-num">—</strong>
         </div>
         <div class="metric">
           <span>Profit cair</span>
-          <strong id="summaryProfitTotal">Rp 0</strong>
+          <strong id="summaryProfitTotal" class="wm-num is-green">Rp 0</strong>
         </div>
         <div class="metric">
           <span>Sisa uang</span>
-          <strong id="summarySisa">Rp 0</strong>
+          <strong id="summarySisa" class="wm-num">Rp 0</strong>
         </div>
       </div>
     </div>
-  </footer>
+  </div>
 
-  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <!-- Bottom Navigation Bar (3 menus: Calculator, Portofolio, Setting) -->
+  <nav class="bottom-nav" role="tablist" aria-label="Menu utama">
+    <button id="navCalculator" class="bottom-nav-btn active" type="button" role="tab" aria-selected="true" data-page="calculator">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="4" y="2" width="16" height="20" rx="2.5" />
+        <line x1="8" y1="6" x2="16" y2="6" />
+        <line x1="8" y1="11" x2="10" y2="11" />
+        <line x1="14" y1="11" x2="16" y2="11" />
+        <line x1="8" y1="15" x2="10" y2="15" />
+        <line x1="14" y1="15" x2="16" y2="15" />
+        <line x1="8" y1="19" x2="16" y2="19" />
+      </svg>
+      <span>Calculator</span>
+    </button>
+    <button id="navPorto" class="bottom-nav-btn" type="button" role="tab" aria-selected="false" data-page="porto">
+      <span class="nav-icon-wrap">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 17l6-6 4 4 8-8" />
+          <path d="M17 7h4v4" />
+          <line x1="3" y1="21" x2="21" y2="21" />
+        </svg>
+        <span id="portoNavBadge" class="nav-badge wm-num" hidden>0</span>
+      </span>
+      <span>Portofolio</span>
+    </button>
+    <button id="navSetting" class="bottom-nav-btn" type="button" role="tab" aria-selected="false" data-page="setting">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z" />
+      </svg>
+      <span>Setting</span>
+    </button>
+  </nav>
+
+  <!-- ==================== MODAL SHEET: LAPORAN INVESTOR ==================== -->
+  <div id="reportSheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="report-sheet-title">
+    <div class="sheet">
+      <div class="sheet-head">
+        <h2 id="report-sheet-title">Laporan Chat Investor</h2>
+        <button class="btn btn-xs btn-quiet" type="button" data-close-sheet="reportSheet">Tutup</button>
+      </div>
+      <div class="filter-pills" id="reportPeriodPills" role="group" aria-label="Periode laporan">
+        <button class="filter-pill" type="button" data-period="week">Minggu ini</button>
+        <button class="filter-pill active" type="button" data-period="month">Bulan ini</button>
+        <button class="filter-pill" type="button" data-period="lastMonth">Bulan lalu</button>
+        <button class="filter-pill" type="button" data-period="all">Semua</button>
+        <button class="filter-pill" type="button" data-period="custom">Custom</button>
+      </div>
+      <div id="reportCustomRange" class="input-grid" hidden style="margin-top: 10px;">
+        <div class="field">
+          <label for="reportStart">Dari</label>
+          <input id="reportStart" class="wm-num" type="date" />
+        </div>
+        <div class="field">
+          <label for="reportEnd">Sampai</label>
+          <input id="reportEnd" class="wm-num" type="date" />
+        </div>
+      </div>
+      <pre id="reportPreview" class="reply-preview wm-num" style="margin-top: 12px; max-height: 280px;"></pre>
+      <div class="reply-sub-actions" style="margin-top: 12px;">
+        <button id="copyReportBtn" class="btn btn-primary" type="button">Copy Chat</button>
+        <button id="shareReportWaBtn" class="btn" type="button">Kirim WhatsApp</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL SHEET: RENCANA TARIK DANA ==================== -->
+  <div id="withdrawSheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="withdraw-sheet-title">
+    <div class="sheet">
+      <div class="sheet-head">
+        <h2 id="withdraw-sheet-title">Rencana Tarik Dana (Rem Saldo)</h2>
+        <button class="btn btn-xs btn-quiet" type="button" data-close-sheet="withdrawSheet">Tutup</button>
+      </div>
+      <p class="field-help" style="margin-bottom: 12px;">
+        Atur tanggal &amp; nominal penarikan investor. Karena bandar tidak transfer Sabtu–Minggu, saldo otomatis ditahan agar cair tepat waktu di hari kerja terakhir.
+      </p>
+      <form id="withdrawForm" class="setting-stack">
+        <div class="input-grid">
+          <div class="field">
+            <label for="withdrawDate">Tanggal tarik</label>
+            <input id="withdrawDate" class="wm-num" type="date" required />
+          </div>
+          <div class="field">
+            <label for="withdrawAmount">Nominal <span class="unit-badge" id="withdrawUnitLabel">(×1.000)</span></label>
+            <input id="withdrawAmount" class="wm-num" type="number" inputmode="numeric" min="1" step="1" placeholder="15000" required />
+            <div class="field-hint wm-num" id="withdrawAmountFmt">Rp 0</div>
+          </div>
+        </div>
+        <div class="field">
+          <label for="withdrawKind">Sumber penarikan</label>
+          <select id="withdrawKind">
+            <option value="profit">Tarik Profit</option>
+            <option value="modal">Tarik Modal</option>
+            <option value="mixed">Campuran (Modal + Profit)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="withdrawNote">Catatan (opsional)</label>
+          <input id="withdrawNote" type="text" placeholder="Misal: Request ibu untuk kebutuhan akhir bulan" />
+        </div>
+        <div id="withdrawLivePreview" class="porto-live-preview wm-num"></div>
+        <div class="reply-sub-actions">
+          <button id="saveWithdrawBtn" class="btn btn-primary" type="submit">Aktifkan Rem Saldo</button>
+          <button id="clearWithdrawBtn" class="btn btn-danger-outline" type="button" hidden>Hapus Rem</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL SHEET: CATAT MUTASI INVESTOR ==================== -->
+  <div id="mutationSheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="mutation-sheet-title">
+    <div class="sheet">
+      <div class="sheet-head">
+        <h2 id="mutation-sheet-title">Catat Mutasi Investor</h2>
+        <button class="btn btn-xs btn-quiet" type="button" data-close-sheet="mutationSheet">Tutup</button>
+      </div>
+      <form id="mutationForm" class="setting-stack">
+        <div class="field">
+          <label for="mutationType">Jenis mutasi</label>
+          <select id="mutationType">
+            <option value="transfer_profit">Transfer Profit ke Investor</option>
+            <option value="topup">Top-up Modal dari Investor (+)</option>
+            <option value="withdraw_modal">Tarik Modal oleh Investor (-)</option>
+            <option value="compound_profit">Compounding (Profit → Modal)</option>
+          </select>
+        </div>
+        <div class="input-grid">
+          <div class="field">
+            <label for="mutationDate">Tanggal</label>
+            <input id="mutationDate" class="wm-num" type="date" required />
+          </div>
+          <div class="field">
+            <label for="mutationAmount">Nominal <span class="unit-badge" id="mutationUnitLabel">(×1.000)</span></label>
+            <input id="mutationAmount" class="wm-num" type="number" inputmode="numeric" min="1" step="1" placeholder="1000" required />
+            <div class="field-hint wm-num" id="mutationAmountFmt">Rp 0</div>
+          </div>
+        </div>
+        <div class="field">
+          <label for="mutationNote">Catatan (opsional)</label>
+          <input id="mutationNote" type="text" placeholder="Misal: TF BCA profit minggu 2" />
+        </div>
+        <button class="btn btn-primary btn-lg" type="submit">Simpan Mutasi</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast with optional Undo (Vault Rule 5.5: no alert/confirm) -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden>
+    <span id="toastMsg"></span>
+    <button id="toastUndoBtn" class="toast-undo" type="button" hidden>Urungkan</button>
+  </div>
 
   <script type="module" src="./app.js"></script>
 </body>

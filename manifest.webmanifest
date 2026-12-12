@@ -1,13 +1,13 @@
 {
-  "name": "Dapur Calc — Hitung Dapur Terbaik",
+  "name": "Dapur Calc — Ledger & Kalkulator Dapur",
   "short_name": "Dapur Calc",
-  "description": "Kalkulator offline-first buat milih dapur paling cuan dan bikin balasan grup WhatsApp.",
+  "description": "Kalkulator offline-first untuk memilih dapur terbaik, memantau trend APR pasar, rem saldo penarikan investor, dan laporan portofolio.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#f4f7f5",
-  "theme_color": "#15803d",
+  "background_color": "#0C0D0F",
+  "theme_color": "#0C0D0F",
   "lang": "id",
   "share_target": {
     "action": "./",

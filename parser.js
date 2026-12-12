@@ -1,5 +1,5 @@
 /**
- * Pure parsing and reply-building utilities for Dapur Calc.
+ * Pure parsing, business-day helpers, and reply-building utilities for Dapur Calc.
  * Importable from both browser ES modules and Node.js.
  */
 
@@ -111,8 +111,9 @@ function isValidCalendarDate(year, month, day) {
   );
 }
 
-function addDays(d, days) {
-  const dt = new Date(Date.UTC(d.year, d.month - 1, d.day + days));
+export function addDays(d, days) {
+  const norm = normalizeDate(d);
+  const dt = new Date(Date.UTC(norm.year, norm.month - 1, norm.day + days));
   return {
     year: dt.getUTCFullYear(),
     month: dt.getUTCMonth() + 1,
@@ -121,13 +122,53 @@ function addDays(d, days) {
 }
 
 /**
+ * Day of week (0 = Sunday, 6 = Saturday) for a date input.
+ */
+export function getDayOfWeek(input) {
+  const d = normalizeDate(input);
+  return new Date(toUTCMidnight(d)).getUTCDay();
+}
+
+/**
+ * Whether a date falls on Saturday (6) or Sunday (0).
+ */
+export function isWeekendDate(input) {
+  const dow = getDayOfWeek(input);
+  return dow === 0 || dow === 6;
+}
+
+/**
+ * If date is Sat/Sun, roll forward to next Monday (bank open). Otherwise same date.
+ * @returns {string} YYYY-MM-DD
+ */
+export function nextBusinessDayISO(input) {
+  const d = normalizeDate(input);
+  const dow = getDayOfWeek(d);
+  if (dow === 6) return formatISODate(addDays(d, 2));
+  if (dow === 0) return formatISODate(addDays(d, 1));
+  return formatISODate(d);
+}
+
+/**
+ * If date is Sat/Sun, roll back to Friday (last bank day). Otherwise same date.
+ * @returns {string} YYYY-MM-DD
+ */
+export function prevBusinessDayISO(input) {
+  const d = normalizeDate(input);
+  const dow = getDayOfWeek(d);
+  if (dow === 6) return formatISODate(addDays(d, -1));
+  if (dow === 0) return formatISODate(addDays(d, -2));
+  return formatISODate(d);
+}
+
+/**
  * Calendar day difference (b - a).
- * @param {{ year: number, month: number, day: number }} a
- * @param {{ year: number, month: number, day: number }} b
+ * @param {{ year: number, month: number, day: number } | string} a
+ * @param {{ year: number, month: number, day: number } | string} b
  * @returns {number}
  */
 export function diffCalendarDays(a, b) {
-  return Math.round((toUTCMidnight(b) - toUTCMidnight(a)) / 86400000);
+  return Math.round((toUTCMidnight(normalizeDate(b)) - toUTCMidnight(normalizeDate(a))) / 86400000);
 }
 
 /**
@@ -156,7 +197,7 @@ function stripEmojis(text) {
   return text.replace(EMOJI_RE, '').trim();
 }
 
-function resolveDayMonth(day, month, today) {
+export function resolveDayMonth(day, month, today) {
   const todayUTC = toUTCMidnight(today);
   for (let offset = 0; offset <= 4; offset += 1) {
     const year = today.year + offset;
@@ -169,7 +210,7 @@ function resolveDayMonth(day, month, today) {
   return null;
 }
 
-function resolveWeekday(weekdayWord, today) {
+export function resolveWeekday(weekdayWord, today) {
   const key = weekdayWord.toLowerCase();
   const targetDow = WEEKDAY_MAP[key];
   if (targetDow === undefined) return null;
@@ -181,10 +222,6 @@ function resolveWeekday(weekdayWord, today) {
 
 /**
  * Parse a single stripped line into an offer object, or null if not an offer.
- * @param {string} rawLine
- * @param {number} lineIndex
- * @param {{ year: number, month: number, day: number }} today
- * @param {string} myTag
  */
 function parseOfferLine(rawLine, lineIndex, today, myTag) {
   const stripped = stripWhatsAppPrefix(rawLine).trim();
@@ -227,7 +264,11 @@ function parseOfferLine(rawLine, lineIndex, today, myTag) {
   const profitPerDay = profit / tenor;
   const yieldRatio = modal > 0 ? profit / modal : 0;
   const yieldPerDay = modal > 0 ? yieldRatio / tenor : 0;
+  const apr = yieldPerDay * 365 * 100;
   const isWeird = modal <= 0 || profit <= 0 || yieldRatio < 0.01 || yieldRatio > 0.06;
+  const cairISO = formatISODate(cairDate);
+  const isWeekendCair = isWeekendDate(cairDate);
+  const effectiveCairDate = nextBusinessDayISO(cairDate);
 
   return {
     id: `line-${lineIndex}`,
@@ -235,12 +276,15 @@ function parseOfferLine(rawLine, lineIndex, today, myTag) {
     rawLine,
     modal,
     profit,
-    cairDate: formatISODate(cairDate),
+    cairDate: cairISO,
+    effectiveCairDate,
+    isWeekendCair,
     cairShort: formatShortDate(cairDate),
     tenor,
     profitPerDay,
     yieldRatio,
     yieldPerDay,
+    apr,
     isEstimated,
     isWeird,
     takenBy,
@@ -251,8 +295,6 @@ function parseOfferLine(rawLine, lineIndex, today, myTag) {
 
 /**
  * Parse a full group message into structured offers.
- * @param {string} text
- * @param {{ today?: string | Date | { year: number, month: number, day: number }, myTag?: string }} [options]
  */
 export function parseGroupMessage(text, options = {}) {
   const today = normalizeDate(options.today);
@@ -280,7 +322,6 @@ export function parseGroupMessage(text, options = {}) {
       if (RECAP_LINE_RE.test(stripWhatsAppPrefix(trimmed))) {
         continue;
       }
-      // If a normal non-recap offer line appears after a non-recap header, allow it only if not recap-shaped.
       if (!OFFER_RE.test(stripWhatsAppPrefix(trimmed))) {
         continue;
       }
@@ -303,10 +344,6 @@ export function parseGroupMessage(text, options = {}) {
 /**
  * Build the reply text by appending ` <tag>` to selected lines,
  * leaving all other lines byte-for-byte identical.
- * @param {string} originalText
- * @param {Set<number> | number[]} selectedLineIndices
- * @param {string} [myTag]
- * @returns {string}
  */
 export function buildReplyText(originalText, selectedLineIndices, myTag = 'vivi') {
   const selectedSet =
@@ -331,10 +368,6 @@ export function buildReplyText(originalText, selectedLineIndices, myTag = 'vivi'
 
 /**
  * Build text containing only the user's selected lines with ` <tag>` appended.
- * @param {string} originalText
- * @param {Set<number> | number[]} selectedLineIndices
- * @param {string} [myTag]
- * @returns {string}
  */
 export function buildMyLinesOnly(originalText, selectedLineIndices, myTag = 'vivi') {
   const selectedSet =
@@ -348,10 +381,9 @@ export function buildMyLinesOnly(originalText, selectedLineIndices, myTag = 'viv
   const result = [];
 
   for (let i = 0; i < lines.length; i += 1) {
-    if (selectedSet.has(i)) {
-      const clean = lines[i].replace(/\r$/, '');
-      result.push(`${clean} ${tag}`);
-    }
+    if (!selectedSet.has(i)) continue;
+    const clean = lines[i].replace(/\r$/, '');
+    result.push(`${clean} ${tag}`);
   }
   return result.join('\n');
 }

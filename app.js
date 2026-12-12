@@ -72,6 +72,7 @@ function defaultState() {
     uangGue: '',
     saldoBandar: '',
     saldoBandarManual: false,
+    bandarSisa: 0,
     myTag: 'reval',
     todayDate: '',
     unit: 1000,
@@ -351,8 +352,15 @@ function switchPage(page) {
 function getDueAtBandar() {
   const summary = computePortoSummary(state.porto, getEffectiveToday());
   const due = summary.dueOrOverdue || [];
-  const total = due.reduce((acc, e) => acc + e.totalCair, 0);
-  return { count: due.length, total };
+  const dueTotal = due.reduce((acc, e) => acc + e.totalCair, 0);
+  const sisa = Math.max(0, Number(state.bandarSisa) || 0);
+  return {
+    count: due.length,
+    dueTotal,
+    sisa,
+    total: dueTotal + sisa,
+    dueIds: due.map((e) => e.id),
+  };
 }
 
 function syncSaldoBandarFromDue() {
@@ -463,14 +471,19 @@ function renderCalculatorMeta() {
   const due = getDueAtBandar();
   const autoHint = $('saldoBandarAutoHint');
   if (autoHint) {
-    if (due.count > 0 && !state.saldoBandarManual) {
+    const parts = [];
+    if (due.count > 0) parts.push(`${due.count} jatuh tempo`);
+    if (due.sisa > 0) parts.push(`sisa ${formatCompactRp(due.sisa)}`);
+    const desc = parts.join(' + ');
+
+    if (due.total > 0 && !state.saldoBandarManual) {
       autoHint.hidden = false;
       autoHint.className = 'field-hint is-green';
-      autoHint.textContent = `Otomatis dari ${due.count} dapur jatuh tempo`;
-    } else if (due.count > 0 && state.saldoBandarManual) {
+      autoHint.textContent = `Otomatis dari ${desc}`;
+    } else if (due.total > 0 && state.saldoBandarManual) {
       autoHint.hidden = false;
       autoHint.className = 'field-hint';
-      autoHint.innerHTML = `<button type="button" class="chip-btn" id="resetBandarAutoBtn" style="padding:2px 8px;font-size:0.7rem;">Pakai ${due.count} jatuh tempo (${escapeHtml(formatCompactRp(due.total))})</button>`;
+      autoHint.innerHTML = `<button type="button" class="chip-btn" id="resetBandarAutoBtn" style="padding:2px 8px;font-size:0.7rem;">Pakai ${escapeHtml(desc)} (${escapeHtml(formatCompactRp(due.total))})</button>`;
       $('resetBandarAutoBtn')?.addEventListener('click', () => {
         state.saldoBandarManual = false;
         syncSaldoBandarFromDue();
@@ -663,6 +676,20 @@ function renderNeedsAttention(summary, ledger) {
   const listEl = $('attentionList');
   const items = [];
 
+  // 0. Remaining bandar cash (sisa setelah dipakai muter dapur baru)
+  const sisaBandar = Math.max(0, Number(state.bandarSisa) || 0);
+  if (sisaBandar > 0) {
+    items.push(`
+      <div class="attention-item">
+        <div class="attention-item-text">
+          <div class="attention-item-title wm-num">Sisa di bandar: ${escapeHtml(formatRupiah(sisaBandar))}</div>
+          <div class="attention-item-sub">Konfirmasi jika bandar sudah TF sisa ini ke saldo rekening lu.</div>
+        </div>
+        <button class="btn btn-xs btn-green-soft" type="button" id="confirmBandarSisaBtn">Masuk Saldo Gua</button>
+      </div>
+    `);
+  }
+
   // 1. Overdue / due today deals
   for (const e of summary.dueOrOverdue) {
     items.push(`
@@ -718,6 +745,10 @@ function renderNeedsAttention(summary, ledger) {
   $('attentionCountBadge').textContent = String(items.length);
   listEl.innerHTML = items.join('');
 
+  const sisaBtn = $('confirmBandarSisaBtn');
+  if (sisaBtn) {
+    sisaBtn.addEventListener('click', confirmBandarSisaToSaldo);
+  }
   listEl.querySelectorAll('[data-confirm-cair]').forEach((btn) => {
     btn.addEventListener('click', () => togglePortoCair(btn.dataset.confirmCair));
   });
@@ -1068,44 +1099,87 @@ function renderMutationsList() {
 }
 
 // ==================== Porto & Mutation Actions ====================
+function confirmBandarSisaToSaldo() {
+  const sisa = Math.max(0, Number(state.bandarSisa) || 0);
+  if (sisa <= 0) return;
+  const prevUang = state.uangGue;
+  const prevSisa = state.bandarSisa;
+
+  const nextUang = Math.max(0, Number(state.uangGue) || 0) + sisa;
+  state.uangGue = String(Math.round(nextUang));
+  state.bandarSisa = 0;
+  $('uangGue').value = state.uangGue;
+  syncSaldoBandarFromDue();
+  saveState();
+  renderPortoPage();
+  renderCalculatorMeta();
+  showToast(`${formatRupiah(sisa)} masuk ke saldo rekening`, () => {
+    state.uangGue = prevUang;
+    state.bandarSisa = prevSisa;
+    $('uangGue').value = prevUang;
+    syncSaldoBandarFromDue();
+    saveState();
+    renderPortoPage();
+    renderCalculatorMeta();
+  });
+}
+
 function togglePortoCair(id) {
   const idx = state.porto.findIndex((e) => e.id === id);
   if (idx === -1) return;
   const prev = { ...state.porto[idx] };
   const prevMut = state.mutations.slice();
+  const prevUang = state.uangGue;
   const nextCair = !prev.isCair;
   state.porto[idx].isCair = nextCair;
 
+  const enriched = enrichPortoEntry(prev);
   const autoMutId = `mc-${id}`;
   let autoCompounded = false;
-  if (nextCair && state.autoCompoundEnabled && prev.profit > 0) {
-    if (!state.mutations.some((m) => m.id === autoMutId)) {
-      state.mutations.push({
-        id: autoMutId,
-        type: 'compound_profit',
-        date: prev.cairDate || getEffectiveToday(),
-        amount: prev.profit,
-        note: `Auto-compound dapur ${formatShortDM(prev.cairDate)}`,
-      });
-      autoCompounded = true;
+  if (nextCair) {
+    // Confirmed cair directly -> cash enters user's rekening balance
+    const nextUang = Math.max(0, Number(state.uangGue) || 0) + enriched.totalCair;
+    state.uangGue = String(Math.round(nextUang));
+    $('uangGue').value = state.uangGue;
+
+    if (state.autoCompoundEnabled && prev.profit > 0) {
+      if (!state.mutations.some((m) => m.id === autoMutId)) {
+        state.mutations.push({
+          id: autoMutId,
+          type: 'compound_profit',
+          date: prev.cairDate || getEffectiveToday(),
+          amount: prev.profit,
+          note: `Auto-compound dapur ${formatShortDM(prev.cairDate)}`,
+        });
+        autoCompounded = true;
+      }
     }
-  } else if (!nextCair) {
+  } else {
+    const nextUang = Math.max(0, (Number(state.uangGue) || 0) - enriched.totalCair);
+    state.uangGue = nextUang > 0 ? String(Math.round(nextUang)) : '';
+    $('uangGue').value = state.uangGue;
     state.mutations = state.mutations.filter((m) => m.id !== autoMutId);
   }
 
+  syncSaldoBandarFromDue();
   saveState();
   renderPortoPage();
+  renderCalculatorMeta();
   const msg = nextCair
     ? autoCompounded
-      ? 'Dapur cair & profit otomatis masuk modal'
-      : 'Dapur ditandai sudah cair'
+      ? `Cair ${formatCompactRp(enriched.totalCair)} masuk saldo & profit otomatis compounding`
+      : `Cair ${formatCompactRp(enriched.totalCair)} masuk ke saldo rekening`
     : 'Status cair dibatalkan';
   showToast(msg, () => {
     const i = state.porto.findIndex((e) => e.id === id);
     if (i !== -1) state.porto[i] = prev;
     state.mutations = prevMut;
+    state.uangGue = prevUang;
+    $('uangGue').value = prevUang;
+    syncSaldoBandarFromDue();
     saveState();
     renderPortoPage();
+    renderCalculatorMeta();
   });
 }
 
@@ -1190,7 +1264,58 @@ function saveSelectedOffersToPorto() {
     showToast('Pilih minimal 1 dapur dulu');
     return;
   }
+
+  // Snapshot previous state for 1-click Undo
+  const prevPorto = state.porto.map((e) => ({ ...e }));
+  const prevMut = state.mutations.slice();
+  const prevUang = state.uangGue;
+  const prevBandar = state.saldoBandar;
+  const prevBandarManual = state.saldoBandarManual;
+  const prevBandarSisa = state.bandarSisa;
+
   const today = getEffectiveToday();
+  const newModalTotal = chosen.reduce((acc, o) => acc + o.modal, 0);
+
+  // Settle any due/unwithdrawn deals at bandar + existing bandarSisa
+  const due = getDueAtBandar();
+  const bandarAvail = state.saldoBandarManual
+    ? Math.max(0, Number(state.saldoBandar) || 0)
+    : due.total;
+
+  // Auto-mark all due deals as Cair so their "Konfirmasi Cair" alerts disappear
+  const dueIdSet = new Set(due.dueIds);
+  for (let i = 0; i < state.porto.length; i += 1) {
+    if (dueIdSet.has(state.porto[i].id)) {
+      state.porto[i].isCair = true;
+      if (state.autoCompoundEnabled && state.porto[i].profit > 0) {
+        const autoMutId = `mc-${state.porto[i].id}`;
+        if (!state.mutations.some((m) => m.id === autoMutId)) {
+          state.mutations.push({
+            id: autoMutId,
+            type: 'compound_profit',
+            date: state.porto[i].cairDate || today,
+            amount: state.porto[i].profit,
+            note: `Auto-compound dapur ${formatShortDM(state.porto[i].cairDate)}`,
+          });
+        }
+      }
+    }
+  }
+
+  // Compute remaining bandar cash or topup deducted from uangGue
+  if (bandarAvail > newModalTotal) {
+    state.bandarSisa = Math.round(bandarAvail - newModalTotal);
+  } else {
+    state.bandarSisa = 0;
+    const topupNeeded = newModalTotal - bandarAvail;
+    if (topupNeeded > 0) {
+      const nextUang = Math.max(0, (Number(state.uangGue) || 0) - topupNeeded);
+      state.uangGue = nextUang > 0 ? String(Math.round(nextUang)) : '';
+      $('uangGue').value = state.uangGue;
+    }
+  }
+  state.saldoBandarManual = false;
+
   const added = chosen.map((o) =>
     enrichPortoEntry({
       investDate: today,
@@ -1202,13 +1327,27 @@ function saveSelectedOffersToPorto() {
     })
   );
   state.porto.push(...added);
+  syncSaldoBandarFromDue();
   saveState();
   renderPortoBadge();
-  const addedIds = new Set(added.map((a) => a.id));
-  showToast(`${added.length} dapur ditambahkan ke Portofolio`, () => {
-    state.porto = state.porto.filter((e) => !addedIds.has(e.id));
+  renderCalculatorResults();
+
+  const sisaMsg =
+    state.bandarSisa > 0
+      ? ` · Sisa di bandar ${formatCompactRp(state.bandarSisa)} (konfirmasi di Porto)`
+      : '';
+  showToast(`${added.length} dapur masuk Porto${sisaMsg}`, () => {
+    state.porto = prevPorto;
+    state.mutations = prevMut;
+    state.uangGue = prevUang;
+    state.saldoBandar = prevBandar;
+    state.saldoBandarManual = prevBandarManual;
+    state.bandarSisa = prevBandarSisa;
+    $('uangGue').value = prevUang;
+    $('saldoBandar').value = prevBandar;
     saveState();
     renderPortoBadge();
+    renderCalculatorResults();
     if (state.activePage === 'porto') renderPortoPage();
   });
 }

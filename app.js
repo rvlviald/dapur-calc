@@ -4,6 +4,8 @@ import {
   buildMyLinesOnly,
   formatISODate,
   normalizeDate,
+  diffCalendarDays,
+  getDayOfWeek,
   isWeekendDate,
   prevBusinessDayISO,
 } from './parser.js';
@@ -267,10 +269,28 @@ function formatPct(val, decimals = 1) {
   return `${(Number(val) || 0).toFixed(decimals).replace('.', ',')}%`;
 }
 
+const DAY_NAMES_ID = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+
 function formatShortDM(iso) {
   if (!iso) return '—';
   const [, m, d] = String(iso).split('-');
   return d && m ? `${d}/${m}` : iso;
+}
+
+function getDayNameID(iso) {
+  if (!iso) return '';
+  return DAY_NAMES_ID[getDayOfWeek(iso)] || '';
+}
+
+function formatCairCountdown(cairISO, todayISO, isCair) {
+  const dayName = getDayNameID(cairISO);
+  if (isCair) {
+    return `${formatShortDM(cairISO)} (${dayName})`;
+  }
+  const rem = diffCalendarDays(todayISO, cairISO);
+  if (rem === 0) return `Hari ini (${dayName})`;
+  if (rem < 0) return `Lewat ${Math.abs(rem)}h (${dayName})`;
+  return `${rem}h (${dayName})`;
 }
 
 function getEffectiveToday() {
@@ -972,6 +992,7 @@ function renderPortoDealsList() {
         <table class="porto-table">
           <thead>
             <tr>
+              <th>Masuk</th>
               <th>Cair</th>
               <th class="num-col">Modal</th>
               <th class="num-col">Profit</th>
@@ -985,9 +1006,14 @@ function renderPortoDealsList() {
               .map((e) => {
                 const { tier } = getAprTier(e.apr);
                 const isDue = !e.isCair && e.cairDate <= today;
+                const countdown = formatCairCountdown(e.cairDate, today, e.isCair);
+                const cairCell = e.isCair
+                  ? escapeHtml(countdown)
+                  : `${escapeHtml(formatShortDM(e.cairDate))} · <b>${escapeHtml(countdown)}</b>`;
                 return `
                   <tr class="${e.isCair ? 'is-cair' : ''}">
-                    <td class="wm-num">${escapeHtml(formatShortDM(e.cairDate))} <span style="color:var(--wm-muted)">(${e.tenor}h)</span></td>
+                    <td class="wm-num" style="color:var(--wm-muted)">${escapeHtml(formatShortDM(e.investDate))}</td>
+                    <td class="wm-num">${cairCell}</td>
                     <td class="wm-num num-col">${escapeHtml(formatCompactRp(e.modal))}</td>
                     <td class="wm-num num-col is-green">+${escapeHtml(formatCompactRp(e.profit))}</td>
                     <td class="wm-num num-col">
@@ -1015,6 +1041,10 @@ function renderPortoDealsList() {
       .map((e) => {
         const { tier } = getAprTier(e.apr);
         const isDue = !e.isCair && e.cairDate <= today;
+        const countdown = formatCairCountdown(e.cairDate, today, e.isCair);
+        const dateLine = e.isCair
+          ? `Masuk ${formatShortDM(e.investDate)} → Cair ${countdown} (${e.tenor} hr)`
+          : `Masuk ${formatShortDM(e.investDate)} · Cair ${formatShortDM(e.cairDate)} · ${countdown}`;
         return `
           <article class="porto-item tier-${tier} ${e.isCair ? 'is-cair' : ''}">
             <div class="porto-item-top">
@@ -1024,7 +1054,8 @@ function renderPortoDealsList() {
                   <span class="offer-profit wm-num">+${escapeHtml(formatCompactRp(e.profit))}</span>
                 </div>
                 <div class="offer-meta wm-num">
-                  <span>${escapeHtml(formatShortDM(e.investDate))} → ${escapeHtml(formatShortDM(e.cairDate))} (${e.tenor} hr · ${escapeHtml(formatCompactRp(e.totalCair))})</span>
+                  <span>${escapeHtml(dateLine)}</span>
+                  <span>Total ${escapeHtml(formatCompactRp(e.totalCair))}</span>
                   ${e.isCair ? '<span class="tag tag-green">Cair</span>' : isDue ? '<span class="tag tag-warn">Jatuh tempo</span>' : '<span class="tag">Aktif</span>'}
                   ${e.isWeekendCair && !e.isCair ? `<span class="tag tag-warn">Sab/Min</span>` : ''}
                   ${e.note ? `<span class="tag">${escapeHtml(e.note)}</span>` : ''}

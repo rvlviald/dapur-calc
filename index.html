@@ -270,9 +270,15 @@
             <h2 id="trend-heading">Trend APR Pasar</h2>
             <p id="trendSummaryLine" class="section-sub wm-num">Otomatis terekam tiap tempel chat grup atau import WA.</p>
           </div>
-          <div class="segmented segmented-sm" role="group" aria-label="Rentang grafik trend">
-            <button id="trendWeekBtn" class="seg-btn active" type="button" data-gran="week">Minggu</button>
-            <button id="trendDayBtn" class="seg-btn" type="button" data-gran="day">Hari</button>
+          <div class="btn-row" style="gap: 6px; flex-wrap: wrap;">
+            <div class="segmented segmented-sm" role="group" aria-label="Metrik grafik trend">
+              <button id="trendAvgBtn" class="seg-btn active" type="button" data-metric="avg">Rata-rata</button>
+              <button id="trendMaxBtn" class="seg-btn" type="button" data-metric="max">Tertinggi</button>
+            </div>
+            <div class="segmented segmented-sm" role="group" aria-label="Rentang grafik trend">
+              <button id="trendWeekBtn" class="seg-btn active" type="button" data-gran="week">Minggu</button>
+              <button id="trendDayBtn" class="seg-btn" type="button" data-gran="day">Hari</button>
+            </div>
           </div>
         </div>
         <div id="trendChartWrap" class="trend-chart-wrap"></div>

@@ -92,6 +92,7 @@ function defaultState() {
     withdrawalPlans: [], // [{ id, targetDate, amount, kind, note, recurrence }]
     marketHistory: [], // [{ date, modal, profit, cairDate, tenor, apr }]
     trendGranularity: 'week', // 'week' | 'day'
+    trendMetric: 'avg', // 'avg' | 'max'
     portoSubtab: 'deals', // 'deals' | 'mutations'
     portoFilter: 'all', // 'all' | 'pending' | 'cair'
     reportPeriod: 'month',
@@ -793,7 +794,10 @@ function renderTrendChart() {
   const wrap = $('trendChartWrap');
   const summaryLine = $('trendSummaryLine');
   const gran = state.trendGranularity || 'week';
+  const metric = state.trendMetric === 'max' ? 'max' : 'avg';
 
+  $('trendAvgBtn')?.classList.toggle('active', metric === 'avg');
+  $('trendMaxBtn')?.classList.toggle('active', metric === 'max');
   $('trendWeekBtn').classList.toggle('active', gran === 'week');
   $('trendDayBtn').classList.toggle('active', gran === 'day');
 
@@ -809,14 +813,16 @@ function renderTrendChart() {
 
   // Keep last 12 buckets for readability
   const pts = trend.series.slice(-12);
-  const latest = pts[pts.length - 1];
-  const prev = pts[pts.length - 2];
-  const delta = Math.round((latest.avgApr - prev.avgApr) * 10) / 10;
+  const valOf = (p) => (metric === 'max' ? p.maxApr : p.avgApr);
+  const latestVal = valOf(pts[pts.length - 1]);
+  const prevVal = valOf(pts[pts.length - 2]);
+  const delta = Math.round((latestVal - prevVal) * 10) / 10;
   const arrow = delta > 0.5 ? '↑' : delta < -0.5 ? '↓' : '→';
   const sign = delta > 0 ? '+' : '';
   const unitName = gran === 'week' ? 'minggu lalu' : 'hari lalu';
+  const metricLabel = metric === 'max' ? 'Tertinggi' : 'Rata-rata';
 
-  summaryLine.innerHTML = `Terbaru <b>${escapeHtml(formatPct(latest.avgApr))}/thn</b> (${arrow} ${sign}${escapeHtml(formatPct(delta))} vs ${unitName} · ${trend.totalRecords} slot)`;
+  summaryLine.innerHTML = `${metricLabel} terbaru <b>${escapeHtml(formatPct(latestVal))}/thn</b> (${arrow} ${sign}${escapeHtml(formatPct(delta))} vs ${unitName} · ${trend.totalRecords} slot)`;
 
   const W = 520;
   const H = 165;
@@ -827,7 +833,7 @@ function renderTrendChart() {
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  const vals = pts.map((p) => p.avgApr);
+  const vals = pts.map(valOf);
   const minVal = Math.max(60, Math.floor((Math.min(...vals) - 10) / 10) * 10);
   const maxVal = Math.ceil((Math.max(...vals) + 10) / 10) * 10;
   const span = Math.max(20, maxVal - minVal);
@@ -855,21 +861,22 @@ function renderTrendChart() {
   }
 
   // Linear polyline (Vault doctrine: linear lines, never monotone)
-  const polyPoints = pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(p.avgApr).toFixed(1)}`).join(' ');
+  const polyPoints = pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(valOf(p)).toFixed(1)}`).join(' ');
 
   // Dots + x-axis labels
   const labelStep = pts.length > 7 ? 2 : 1;
   const dotsSvg = pts
     .map((p, i) => {
+      const v = valOf(p);
       const x = xAt(i).toFixed(1);
-      const y = yAt(p.avgApr).toFixed(1);
+      const y = yAt(v).toFixed(1);
       const isLast = i === pts.length - 1;
       const showLabel = i % labelStep === 0 || isLast;
       return `
         <circle cx="${x}" cy="${y}" r="${isLast ? 4.5 : 2.8}" fill="${isLast ? 'var(--wm-accent)' : 'var(--wm-text-secondary)'}" />
         ${
           isLast
-            ? `<text x="${x}" y="${Number(y) - 8}" text-anchor="end" fill="var(--wm-text)" font-size="10.5" font-weight="600" font-family="Roboto Mono, monospace">${p.avgApr.toFixed(1)}%</text>`
+            ? `<text x="${x}" y="${Number(y) - 8}" text-anchor="end" fill="var(--wm-text)" font-size="10.5" font-weight="600" font-family="Roboto Mono, monospace">${v.toFixed(1)}%</text>`
             : ''
         }
         ${
@@ -882,7 +889,7 @@ function renderTrendChart() {
     .join('');
 
   wrap.innerHTML = `
-    <svg class="trend-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Grafik trend rata-rata APR pasar">
+    <svg class="trend-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Grafik trend ${metricLabel.toLowerCase()} APR pasar">
       ${gridSvg}
       ${benchSvg}
       <polyline fill="none" stroke="var(--wm-text-secondary)" stroke-width="1.8" points="${polyPoints}" />
@@ -1880,6 +1887,16 @@ function bindEvents() {
   });
 
   // Portofolio controls
+  $('trendAvgBtn')?.addEventListener('click', () => {
+    state.trendMetric = 'avg';
+    saveState();
+    renderTrendChart();
+  });
+  $('trendMaxBtn')?.addEventListener('click', () => {
+    state.trendMetric = 'max';
+    saveState();
+    renderTrendChart();
+  });
   $('trendWeekBtn').addEventListener('click', () => {
     state.trendGranularity = 'week';
     saveState();

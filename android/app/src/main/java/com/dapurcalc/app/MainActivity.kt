@@ -9,7 +9,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
+import java.io.File
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -28,6 +30,7 @@ class MainActivity : Activity() {
     companion object {
         private const val FILE_CHOOSER_REQ = 2001
         private const val NOTIF_PERM_REQ = 2002
+        private const val ALARM_AUDIO_REQ = 2003
         private const val VIRTUAL_HOST = "dapur.local"
     }
 
@@ -118,6 +121,27 @@ class MainActivity : Activity() {
             val res = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
             fileUploadCallback?.onReceiveValue(res)
             fileUploadCallback = null
+        } else if (requestCode == ALARM_AUDIO_REQ && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            savePickedAlarmAudio(uri)
+            webView.evaluateJavascript("window.__dapurOnResume && window.__dapurOnResume();", null)
+        }
+    }
+
+    private fun savePickedAlarmAudio(uri: Uri) {
+        runCatching {
+            var displayName = "Audio kustom"
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) displayName = c.getString(idx) ?: displayName
+                }
+            }
+            val dest = File(filesDir, "custom_alarm_audio")
+            contentResolver.openInputStream(uri)?.use { input ->
+                dest.outputStream().use { output -> input.copyTo(output) }
+            }
+            DapurPrefs.setAlarmAudio(this, dest.absolutePath, displayName)
         }
     }
 
@@ -183,6 +207,37 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun consumePendingMarketJson(): String = DapurPrefs.consumePendingMarketSnapshots(this@MainActivity)
+
+        @JavascriptInterface
+        fun consumeSeedJson(): String {
+            val seedFile = File(filesDir, "seed_state.json")
+            if (!seedFile.exists()) return ""
+            return runCatching {
+                val txt = seedFile.readText()
+                seedFile.delete()
+                txt
+            }.getOrDefault("")
+        }
+
+        @JavascriptInterface
+        fun getAlarmAudioName(): String = DapurPrefs.getAlarmAudioName(this@MainActivity)
+
+        @JavascriptInterface
+        fun pickAlarmAudio() {
+            runOnUiThread {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "audio/*"
+                }
+                runCatching { startActivityForResult(intent, ALARM_AUDIO_REQ) }
+            }
+        }
+
+        @JavascriptInterface
+        fun clearAlarmAudio() {
+            runCatching { File(filesDir, "custom_alarm_audio").delete() }
+            DapurPrefs.clearAlarmAudio(this@MainActivity)
+        }
 
         @JavascriptInterface
         fun testAlarm(sampleChat: String) {

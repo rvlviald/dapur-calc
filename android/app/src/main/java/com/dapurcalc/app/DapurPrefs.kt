@@ -20,8 +20,24 @@ object DapurPrefs {
     fun getSenderFilter(context: Context): String = prefs(context).getString("senderFilter", "Liana 54") ?: "Liana 54"
     fun getUangGue(context: Context): Int = prefs(context).getInt("uangGue", 0)
     fun getSaldoBandar(context: Context): Int = prefs(context).getInt("saldoBandar", 0)
-    fun getMyTag(context: Context): String = prefs(context).getString("myTag", "vivi") ?: "vivi"
+    fun getMyTag(context: Context): String = prefs(context).getString("myTag", "reval") ?: "reval"
     fun getUnit(context: Context): Int = prefs(context).getInt("unit", 1000)
+    fun getAlarmAudioPath(context: Context): String = prefs(context).getString("alarmAudioPath", "") ?: ""
+    fun getAlarmAudioName(context: Context): String = prefs(context).getString("alarmAudioName", "") ?: ""
+
+    fun setAlarmAudio(context: Context, path: String, name: String) {
+        prefs(context).edit()
+            .putString("alarmAudioPath", path)
+            .putString("alarmAudioName", name)
+            .apply()
+    }
+
+    fun clearAlarmAudio(context: Context) {
+        prefs(context).edit()
+            .remove("alarmAudioPath")
+            .remove("alarmAudioName")
+            .apply()
+    }
     fun isMinAprEnabled(context: Context): Boolean = prefs(context).getBoolean("minAprEnabled", false)
     fun getMinAprValue(context: Context): Double = prefs(context).getFloat("minAprValue", 105f).toDouble()
     fun getHoldAmount(context: Context): Int = prefs(context).getInt("holdAmount", 0)

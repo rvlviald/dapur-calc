@@ -7,8 +7,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.media.Ringtone
 import android.media.RingtoneManager
+import java.io.File
 import android.os.Build
 import android.os.IBinder
 import android.os.VibrationEffect
@@ -28,6 +30,7 @@ class DapurAlarmService : Service() {
     }
 
     private var ringtone: Ringtone? = null
+    private var mediaPlayer: MediaPlayer? = null
     private var vibrator: Vibrator? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -115,18 +118,42 @@ class DapurAlarmService : Service() {
 
     private fun startRinging() {
         stopRinging()
-        runCatching {
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            ringtone = RingtoneManager.getRingtone(applicationContext, uri)?.apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val customPath = DapurPrefs.getAlarmAudioPath(applicationContext)
+        val customFile = if (customPath.isNotBlank()) File(customPath) else null
+
+        var playedCustom = false
+        if (customFile != null && customFile.exists() && customFile.length() > 0) {
+            runCatching {
+                mediaPlayer = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    setDataSource(customFile.absolutePath)
                     isLooping = true
+                    prepare()
+                    start()
                 }
-                audioAttributes = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-                play()
+                playedCustom = true
+            }
+        }
+
+        if (!playedCustom) {
+            runCatching {
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                ringtone = RingtoneManager.getRingtone(applicationContext, uri)?.apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        isLooping = true
+                    }
+                    audioAttributes = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                    play()
+                }
             }
         }
 
@@ -148,6 +175,11 @@ class DapurAlarmService : Service() {
     }
 
     private fun stopRinging() {
+        runCatching {
+            mediaPlayer?.stop()
+            mediaPlayer?.release()
+        }
+        mediaPlayer = null
         runCatching { ringtone?.stop() }
         ringtone = null
         runCatching { vibrator?.cancel() }

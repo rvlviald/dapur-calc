@@ -71,7 +71,7 @@ function defaultState() {
     groupText: '',
     uangGue: '',
     saldoBandar: '',
-    myTag: 'vivi',
+    myTag: 'reval',
     todayDate: '',
     unit: 1000,
     mode: 'perDay', // 'perDay' | 'total'
@@ -173,6 +173,33 @@ function syncNativeBridge() {
 function pullNativePendingData() {
   if (!window.DapurNative) return;
   try {
+    // One-time seed import (used when pushing personal porto & market history via ADB)
+    if (typeof window.DapurNative.consumeSeedJson === 'function') {
+      const rawSeed = window.DapurNative.consumeSeedJson();
+      if (rawSeed && rawSeed.trim()) {
+        const seed = JSON.parse(rawSeed);
+        if (seed.myTag) state.myTag = seed.myTag;
+        if (Array.isArray(seed.porto) && seed.porto.length > 0) {
+          const existingKeys = new Set(
+            state.porto.map((e) => `${e.investDate}|${e.cairDate}|${e.modal}|${e.profit}`)
+          );
+          for (const raw of seed.porto) {
+            const k = `${raw.investDate}|${raw.cairDate}|${raw.modal}|${raw.profit}`;
+            if (!existingKeys.has(k)) {
+              state.porto.push(enrichPortoEntry(raw));
+              existingKeys.add(k);
+            }
+          }
+        }
+        if (Array.isArray(seed.marketHistory) && seed.marketHistory.length > 0) {
+          const merged = mergeMarketSnapshots(state.marketHistory, seed.marketHistory);
+          state.marketHistory = merged.records;
+        }
+        saveState();
+        renderPortoBadge();
+        showToast(`Data porto (${state.porto.length} dapur) & trend pasar (${state.marketHistory.length} slot) siap!`);
+      }
+    }
     if (typeof window.DapurNative.consumePendingMarketJson === 'function') {
       const rawMarket = window.DapurNative.consumePendingMarketJson();
       const incoming = JSON.parse(rawMarket || '[]');
@@ -1409,6 +1436,15 @@ function renderSettingPage() {
       $('nativeAlarmEnabled').checked = state.nativeAlarmEnabled !== false;
       $('nativeGroupFilter').value = state.nativeGroupFilter ?? 'Dapur Group';
       $('nativeSenderFilter').value = state.nativeSenderFilter ?? 'Liana 54';
+      const audioName = window.DapurNative.getAlarmAudioName?.() || '';
+      const audioEl = $('nativeAlarmAudioName');
+      const resetAudioBtn = $('resetAlarmAudioBtn');
+      if (audioEl) {
+        audioEl.textContent = audioName
+          ? `Suara alarm: ${audioName}`
+          : 'Suara alarm: Default sistem';
+      }
+      if (resetAudioBtn) resetAudioBtn.hidden = !audioName;
     }
   }
 }
@@ -1843,6 +1879,14 @@ function bindEvents() {
   $('nativeSenderFilter')?.addEventListener('input', (e) => {
     state.nativeSenderFilter = e.target.value;
     saveState();
+  });
+  $('pickAlarmAudioBtn')?.addEventListener('click', () => {
+    window.DapurNative?.pickAlarmAudio?.();
+  });
+  $('resetAlarmAudioBtn')?.addEventListener('click', () => {
+    window.DapurNative?.clearAlarmAudio?.();
+    renderSettingPage();
+    showToast('Suara alarm kembali ke default sistem');
   });
   $('testAlarmBtn')?.addEventListener('click', () => {
     window.DapurNative?.testAlarm?.(state.groupText || '');

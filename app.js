@@ -196,6 +196,7 @@ function pullNativePendingData() {
           state.marketHistory = merged.records;
         }
         saveState();
+        renderCalculatorMeta();
         renderPortoBadge();
         showToast(`Data porto (${state.porto.length} dapur) & trend pasar (${state.marketHistory.length} slot) siap!`);
       }

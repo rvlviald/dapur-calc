@@ -854,16 +854,23 @@ select:focus {
 
 .figure-lead {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
-  gap: 12px;
+  gap: 10px 14px;
   padding: 16px;
   border-bottom: 1px solid var(--wm-border);
 }
 
+.figure-lead-main {
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
 .figure-lead-side {
   text-align: right;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .figure-label {
@@ -875,7 +882,7 @@ select:focus {
 
 .figure-hero {
   display: block;
-  font-size: 1.65rem;
+  font-size: 1.48rem;
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.15;
